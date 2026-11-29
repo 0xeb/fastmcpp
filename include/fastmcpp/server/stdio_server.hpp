@@ -13,7 +13,7 @@
 namespace fastmcpp::server
 {
 
-class ListenStream;
+class ServerStream;
 
 /**
  * STDIO-based MCP server wrapper for line-delimited JSON-RPC communication.
@@ -90,7 +90,7 @@ class StdioServerWrapper
     fastmcpp::Json dispatch(const fastmcpp::Json& request);
     /// Write one JSON-RPC line; listen streams write from their own threads.
     void write_line(const std::string& line);
-    void serve_listen_stream(std::shared_ptr<ListenStream> stream);
+    void serve_listen_stream(std::shared_ptr<ServerStream> stream);
     /// Close open listen streams gracefully and join their writers.
     void finish_listen_streams();
     /// Join writers whose stream has ended.
@@ -100,7 +100,7 @@ class StdioServerWrapper
 
     struct ListenWriter
     {
-        std::shared_ptr<ListenStream> stream;
+        std::shared_ptr<ServerStream> stream;
         std::thread thread;
         std::atomic<bool> done{false};
     };

@@ -132,7 +132,7 @@ void StdioServerWrapper::write_line(const std::string& line)
 
 // A listen response on stdio is the ack, the events and the closing result,
 // written inline as JSON lines while the reader keeps serving requests.
-void StdioServerWrapper::serve_listen_stream(std::shared_ptr<ListenStream> stream)
+void StdioServerWrapper::serve_listen_stream(std::shared_ptr<ServerStream> stream)
 {
     reap_listen_writers();
     auto writer = std::make_shared<ListenWriter>();
@@ -141,14 +141,15 @@ void StdioServerWrapper::serve_listen_stream(std::shared_ptr<ListenStream> strea
     writer->thread = std::thread(
         [this, stream, done = &writer->done]()
         {
-            write_line(stream->ack_frame().dump());
+            if (auto opening = stream->opening_frame())
+                write_line(opening->dump());
             for (;;)
             {
                 fastmcpp::Json frame;
                 auto next = stream->next(frame, std::chrono::milliseconds(250));
-                if (next == ListenStream::Next::Event || next == ListenStream::Next::Final)
+                if (next == ServerStream::Next::Event || next == ServerStream::Next::Final)
                     write_line(frame.dump());
-                if (next == ListenStream::Next::Final || next == ListenStream::Next::Aborted)
+                if (next == ServerStream::Next::Final || next == ServerStream::Next::Aborted)
                     break;
             }
             done->store(true);
@@ -181,7 +182,7 @@ bool StdioServerWrapper::cancel_listen_stream(const fastmcpp::Json& notification
     const fastmcpp::Json params = notification.value("params", fastmcpp::Json::object());
     if (!params.is_object() || !params.contains("requestId"))
         return false;
-    std::shared_ptr<ListenStream> target;
+    std::shared_ptr<ServerStream> target;
     {
         std::lock_guard<std::mutex> lock(listen_mutex_);
         for (const auto& w : listen_writers_)

@@ -22,7 +22,7 @@
 namespace fastmcpp::server
 {
 
-class ListenStream;
+class ServerStream;
 
 /**
  * Streamable HTTP MCP server wrapper.
@@ -215,7 +215,7 @@ class StreamableHttpServerWrapper
     /// envelope ladder, table-mapped HTTP status.
     void handle_modern_post(const httplib::Request& req, httplib::Response& res);
     /// Answer a `subscriptions/listen` request with its SSE stream.
-    void serve_listen_stream(std::shared_ptr<ListenStream> stream, const httplib::Request& req,
+    void serve_listen_stream(std::shared_ptr<ServerStream> stream, const httplib::Request& req,
                              httplib::Response& res);
     /// Listen streams this server serves at once before refusing more.
     size_t max_listen_streams() const;
@@ -256,7 +256,7 @@ class StreamableHttpServerWrapper
     std::chrono::milliseconds listen_ping_interval_{15000};
     std::mutex listen_mutex_;
     std::condition_variable listen_cv_;
-    std::vector<std::weak_ptr<ListenStream>> listen_streams_;
+    std::vector<std::weak_ptr<ServerStream>> listen_streams_;
     size_t listen_active_{0};
 };
 

@@ -305,7 +305,7 @@ namespace
 
 struct Parked
 {
-    std::shared_ptr<ListenStream> stream;
+    std::shared_ptr<ServerStream> stream;
     std::chrono::steady_clock::time_point at;
 };
 
@@ -348,7 +348,7 @@ ListenStreamScope::~ListenStreamScope()
 
 void expire_unclaimed_listen_streams()
 {
-    std::vector<std::shared_ptr<ListenStream>> expired;
+    std::vector<std::shared_ptr<ServerStream>> expired;
     {
         std::lock_guard<std::mutex> lock(parking_mutex());
         auto& lot = parking_lot();
@@ -370,17 +370,28 @@ void expire_unclaimed_listen_streams()
         s->abort();
 }
 
-Json park_listen_stream(const Json& id, std::shared_ptr<ListenStream> stream)
+Json park_server_stream(std::shared_ptr<ServerStream> stream)
 {
     const std::uint64_t ticket = next_ticket.fetch_add(1);
     {
         std::lock_guard<std::mutex> lock(parking_mutex());
         parking_lot().emplace(ticket, Parked{std::move(stream), std::chrono::steady_clock::now()});
     }
-    return Json{{"jsonrpc", "2.0"}, {"id", id}, {"result", Json{{kListenStreamResultKey, ticket}}}};
+    return Json{{kListenStreamResultKey, ticket}};
 }
 
-std::shared_ptr<ListenStream> claim_listen_stream(const Json& reply)
+Json park_listen_stream(const Json& id, std::shared_ptr<ServerStream> stream)
+{
+    return Json{{"jsonrpc", "2.0"}, {"id", id}, {"result", park_server_stream(std::move(stream))}};
+}
+
+bool is_stream_handoff(const Json& reply)
+{
+    return reply.is_object() && reply.contains("result") && reply["result"].is_object() &&
+           reply["result"].contains(kListenStreamResultKey);
+}
+
+std::shared_ptr<ServerStream> claim_listen_stream(const Json& reply)
 {
     if (!reply.is_object() || !reply.contains("result") || !reply["result"].is_object())
         return nullptr;

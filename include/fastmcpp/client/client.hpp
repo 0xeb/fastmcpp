@@ -8,6 +8,7 @@
 #include "fastmcpp/client/subscription.hpp"
 #include "fastmcpp/client/types.hpp"
 #include "fastmcpp/exceptions.hpp"
+#include "fastmcpp/mcp/envelope.hpp"
 #include "fastmcpp/protocol.hpp"
 #include "fastmcpp/server/server.hpp"
 #include "fastmcpp/telemetry.hpp"
@@ -152,6 +153,50 @@ class IModernEraTransport
     virtual ~IModernEraTransport() = default;
     /// Switch the routing headers on (modern era) or off (handshake era).
     virtual void set_modern_routing(bool enabled) = 0;
+};
+
+/// Extra HTTP headers for the requests this thread sends while a scope is
+/// open. On a 2026-07-28 connection the HTTP transports add them to each
+/// request (after their own routing headers), which is how a call carries the
+/// `Mcp-Name` and `Mcp-Param-*` headers an extension method needs. Other
+/// transports ignore them. Scopes nest; the innermost wins for a repeated name.
+class RequestHeaderScope
+{
+  public:
+    using Headers = std::vector<std::pair<std::string, std::string>>;
+
+    explicit RequestHeaderScope(Headers headers) : previous_(current())
+    {
+        Headers merged = previous_ ? *previous_ : Headers{};
+        for (auto& header : headers)
+            merged.push_back(std::move(header));
+        headers_ = std::move(merged);
+        current() = &headers_;
+    }
+
+    ~RequestHeaderScope()
+    {
+        current() = previous_;
+    }
+
+    RequestHeaderScope(const RequestHeaderScope&) = delete;
+    RequestHeaderScope& operator=(const RequestHeaderScope&) = delete;
+
+    /// The headers open on this thread, or null.
+    static const Headers* active()
+    {
+        return current();
+    }
+
+  private:
+    static const Headers*& current()
+    {
+        thread_local const Headers* headers = nullptr;
+        return headers;
+    }
+
+    Headers headers_;
+    const Headers* previous_;
 };
 
 /// Optional transport interface: some transports expose MCP session IDs.
@@ -353,6 +398,7 @@ class Client
     {
         auto response = cacheable_call("tools/list", fastmcpp::Json::object(), "", cache_mode);
         auto parsed = parse_list_tools_result(response);
+        absorb_tool_listing(parsed, !parsed.nextCursor);
         tool_output_schemas_.clear();
         for (const auto& t : parsed.tools)
             if (t.outputSchema)
@@ -374,6 +420,7 @@ class Client
                 payload["cursor"] = *cursor;
             auto response = cacheable_call("tools/list", payload, "", CacheMode::Use);
             auto parsed = parse_list_tools_result(response);
+            absorb_tool_listing(parsed, !cursor && !parsed.nextCursor);
             for (auto& t : parsed.tools)
             {
                 if (t.outputSchema)
@@ -421,8 +468,10 @@ class Client
         };
         auto sent = std::make_shared<SentId>();
 
-        auto invoke_request = [this, payload = stamp_envelope(payload), sent]()
+        auto invoke_request = [this, payload = stamp_envelope(payload), sent,
+                               param_headers = tool_param_headers(name, arguments)]()
         {
+            RequestHeaderScope scope(param_headers);
             return transport_->request_tracked("tools/call", payload,
                                                [sent](const fastmcpp::Json& id)
                                                {
@@ -510,8 +559,13 @@ class Client
         }
 
         response = resolve_input_required(
-            std::move(response), [this](const fastmcpp::Json& retry_payload)
-            { return call("tools/call", retry_payload); }, payload);
+            std::move(response),
+            [this, &name, &arguments](const fastmcpp::Json& retry_payload)
+            {
+                RequestHeaderScope scope(tool_param_headers(name, arguments));
+                return call("tools/call", retry_payload);
+            },
+            payload);
 
         // A tool the server ran as a background task (SEP-2663): drive it to its
         // result, so callers see the same CallToolResult a foreground call gives.
@@ -1123,6 +1177,30 @@ class Client
             new Subscription(id, *honored, route, cancel, std::move(driver)));
     }
 
+    /// Send request @p route as a stream on a 2026-07-28 connection: the
+    /// request is stamped with the envelope and every JSON-RPC message of its
+    /// response goes to @p on_message until it ends, @p on_message returns
+    /// false, or @p cancel fires. For extension methods whose response is a
+    /// stream (`events/stream`); listen() is the typed form for
+    /// `subscriptions/listen`.
+    /// @throws ListenNotSupportedError on a handshake-era connection or a
+    ///         transport that cannot stream.
+    void stream(const std::string& route, const fastmcpp::Json& payload, const fastmcpp::Json& id,
+                const std::function<bool(const fastmcpp::Json&)>& on_message, StreamCancel& cancel)
+    {
+        auto* streaming = dynamic_cast<IStreamingTransport*>(transport_.get());
+        if (!modern_ || streaming == nullptr)
+            throw ListenNotSupportedError(negotiated_protocol_version());
+        auto transport = transport_;
+        streaming->stream_request(route, stamp_envelope(payload), id, on_message, cancel);
+    }
+
+    /// True when the transport can carry a streamed response.
+    bool can_stream() const
+    {
+        return modern_ && dynamic_cast<IStreamingTransport*>(transport_.get()) != nullptr;
+    }
+
     /// What the server told us when we connected, whichever era was negotiated.
     const std::optional<InitializeResult>& server_info() const noexcept
     {
@@ -1335,6 +1413,18 @@ class Client
         return extensions_;
     }
 
+    /// Per-client state a client extension keeps (its routing tables, say),
+    /// created on first use and living as long as the client.
+    template <typename T>
+    T& extension_state(const std::string& identifier)
+    {
+        std::lock_guard<std::mutex> lock(extension_state_->mutex);
+        auto& slot = extension_state_->slots[identifier];
+        if (!slot)
+            slot = std::make_shared<T>();
+        return *std::static_pointer_cast<T>(slot);
+    }
+
     /// Poll server notifications and dispatch to callbacks (sampling/elicitation/roots)
     void poll_notifications()
     {
@@ -1538,6 +1628,54 @@ class Client
 
     std::shared_ptr<CallbackState> callbacks_;
     std::unordered_map<std::string, fastmcpp::Json> tool_output_schemas_;
+    struct ExtensionState
+    {
+        std::mutex mutex;
+        std::map<std::string, std::shared_ptr<void>> slots;
+    };
+    std::shared_ptr<ExtensionState> extension_state_ = std::make_shared<ExtensionState>();
+    /// Per listed tool: argument path -> x-mcp-header token (2026-07-28).
+    std::unordered_map<std::string, mcp::XMcpHeaderMap> tool_header_maps_;
+
+    /// On a 2026-07-28 connection drop tools whose x-mcp-header annotations
+    /// are invalid, as the spec requires, and record each kept tool's header
+    /// map so tools/call can mirror its arguments. A @p complete listing
+    /// (one uncursored page) forgets the maps of tools it no longer lists.
+    void absorb_tool_listing(ListToolsResult& result, bool complete)
+    {
+        if (!modern_)
+            return;
+        std::vector<ToolInfo> kept;
+        for (auto& tool : result.tools)
+        {
+            if (mcp::find_invalid_x_mcp_header(tool.inputSchema))
+            {
+                tool_header_maps_.erase(tool.name);
+                continue;
+            }
+            tool_header_maps_[tool.name] = mcp::x_mcp_header_map(tool.inputSchema);
+            kept.push_back(std::move(tool));
+        }
+        result.tools = std::move(kept);
+        if (complete)
+        {
+            std::unordered_set<std::string> names;
+            for (const auto& tool : result.tools)
+                names.insert(tool.name);
+            for (auto it = tool_header_maps_.begin(); it != tool_header_maps_.end();)
+                it = names.count(it->first) ? std::next(it) : tool_header_maps_.erase(it);
+        }
+    }
+
+    /// `Mcp-Param-*` headers for a tools/call, or none when the tool was never listed.
+    RequestHeaderScope::Headers tool_param_headers(const std::string& name,
+                                                   const fastmcpp::Json& arguments) const
+    {
+        auto it = tool_header_maps_.find(name);
+        if (!modern_ || it == tool_header_maps_.end())
+            return {};
+        return mcp::mcp_param_headers(it->second, arguments);
+    }
     int input_required_max_rounds_{kDefaultInputRequiredMaxRounds};
     std::map<std::string, fastmcpp::Json> extensions_{
         {kTasksExtensionId, fastmcpp::Json::object()}};
@@ -2499,7 +2637,11 @@ inline std::shared_ptr<ToolTask> Client::call_tool_task(const std::string& name,
     if (modern_)
     {
         fastmcpp::Json payload = {{"name", name}, {"arguments", arguments}};
-        fastmcpp::Json response = call("tools/call", payload);
+        fastmcpp::Json response;
+        {
+            RequestHeaderScope scope(tool_param_headers(name, arguments));
+            response = call("tools/call", payload);
+        }
         const fastmcpp::Json& body = rpc_body(response);
         if (body.is_object() && body.value("resultType", std::string()) == "task" &&
             body.contains("taskId") && body["taskId"].is_string())

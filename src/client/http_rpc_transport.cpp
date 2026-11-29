@@ -216,6 +216,9 @@ HttpRpcTransport::request_headers(const fastmcpp::Json& rpc, const std::string& 
                 rpc["params"].contains(name_key) && rpc["params"][name_key].is_string())
                 headers["Mcp-Name"] =
                     fastmcpp::mcp::encode_header_value(rpc["params"][name_key].get<std::string>());
+            if (const auto* extra = RequestHeaderScope::active())
+                for (const auto& [name, value] : *extra)
+                    headers[name] = value;
         }
     }
     headers.emplace("Accept", "application/json, text/event-stream");

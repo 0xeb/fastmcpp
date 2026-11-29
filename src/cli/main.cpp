@@ -1,6 +1,7 @@
 #include "../internal/pyjson.hpp"
 #include "fastmcpp/app.hpp"
 #include "fastmcpp/client/client.hpp"
+#include "fastmcpp/client/events.hpp"
 #include "fastmcpp/client/transports.hpp"
 #include "fastmcpp/mcp/handler.hpp"
 #include "fastmcpp/protocol.hpp"
@@ -8,6 +9,7 @@
 #include "fastmcpp/server/server.hpp"
 #include "fastmcpp/version.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -90,6 +92,7 @@ static int usage(int exit_code = 1)
         << "  fastmcpp install <stdio|mcp-json|goose|cursor|claude-desktop|claude-code|gemini-cli> "
            "[server_spec]\n";
     std::cout << "  fastmcpp tasks --help\n";
+    std::cout << "  fastmcpp events <list|watch> --help\n";
     std::cout << "  fastmcpp auth cimd <create|validate> --help\n";
     std::cout << "\n";
     print_connection_options();
@@ -544,6 +547,374 @@ static int run_tasks_command(int argc, char** argv)
     catch (const std::exception& e)
     {
         std::cerr << "Error: " << e.what() << "\n";
+        return 1;
+    }
+}
+
+static int events_usage(int exit_code = 1)
+{
+    std::cout << "fastmcpp events (the MCP Events extension, SEP-3415; experimental)\n";
+    std::cout << "Usage:\n";
+    std::cout << "  fastmcpp events list  [connection options] [--json]\n";
+    std::cout << "  fastmcpp events watch <event> [key=value ...] [connection options]\n";
+    std::cout << "                        [--input-json <json>] [--cursor <c>] [--max-age <s>]\n";
+    std::cout << "                        [--delivery poll|push] [--count <n>]\n";
+    std::cout << "                        [--min-poll-interval <s>] [--json]\n";
+    std::cout << "\n";
+    std::cout << "watch prints each event as it arrives, then the cursor to resume from.\n";
+    std::cout << "Arguments are key=value pairs, coerced with the event type's input schema.\n";
+    std::cout << "\n";
+    print_connection_options();
+    return exit_code;
+}
+
+// Terminal-safe text from the server: control characters are escaped.
+static std::string safe_text(const std::string& value)
+{
+    std::string out;
+    for (unsigned char c : value)
+    {
+        if (c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7F))
+            out.push_back(static_cast<char>(c));
+        else
+        {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\x%02x", c);
+            out += buf;
+        }
+    }
+    return out;
+}
+
+static std::string schema_type_string(const fastmcpp::Json& schema)
+{
+    if (schema.contains("anyOf") && schema["anyOf"].is_array())
+    {
+        std::string out;
+        for (const auto& branch : schema["anyOf"])
+            out += (out.empty() ? "" : " | ") + schema_type_string(branch);
+        return out;
+    }
+    static const std::unordered_map<std::string, std::string> names = {
+        {"string", "str"}, {"integer", "int"}, {"number", "float"}, {"boolean", "bool"},
+        {"array", "list"}, {"object", "dict"}, {"null", "None"}};
+    auto name = [&](const std::string& t)
+    {
+        auto it = names.find(t);
+        return it == names.end() ? t : it->second;
+    };
+    if (schema.contains("type") && schema["type"].is_array())
+    {
+        std::string out;
+        for (const auto& t : schema["type"])
+            if (t.is_string())
+                out += (out.empty() ? "" : " | ") + name(t.get<std::string>());
+        return out;
+    }
+    if (schema.contains("type") && schema["type"].is_string())
+        return name(schema["type"].get<std::string>());
+    return "any";
+}
+
+// A key=value CLI value, coerced by the property's schema type.
+static fastmcpp::Json coerce_cli_value(const std::string& raw, const fastmcpp::Json& schema)
+{
+    std::string type = "string";
+    bool nullable = false;
+    const fastmcpp::Json* s = &schema;
+    if (schema.contains("anyOf") && schema["anyOf"].is_array())
+    {
+        std::vector<const fastmcpp::Json*> others;
+        for (const auto& b : schema["anyOf"])
+            if (b.value("type", std::string()) == "null")
+                nullable = true;
+            else
+                others.push_back(&b);
+        if (others.size() != 1)
+            return raw;
+        s = others.front();
+    }
+    if (s->contains("type") && (*s)["type"].is_string())
+        type = (*s)["type"].get<std::string>();
+    if (raw == "null" && nullable && type != "string")
+        return nullptr;
+    if (type == "integer")
+    {
+        try
+        {
+            size_t pos = 0;
+            long long v = std::stoll(raw, &pos);
+            if (pos == raw.size())
+                return v;
+        }
+        catch (...)
+        {
+        }
+        throw std::invalid_argument("Expected integer, got '" + raw + "'");
+    }
+    if (type == "number")
+    {
+        try
+        {
+            size_t pos = 0;
+            double v = std::stod(raw, &pos);
+            if (pos == raw.size())
+                return v;
+        }
+        catch (...)
+        {
+        }
+        throw std::invalid_argument("Expected number, got '" + raw + "'");
+    }
+    if (type == "boolean")
+    {
+        std::string lower;
+        for (char c : raw)
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        if (lower == "true" || lower == "1" || lower == "yes")
+            return true;
+        if (lower == "false" || lower == "0" || lower == "no")
+            return false;
+        throw std::invalid_argument("Expected boolean, got '" + raw + "'");
+    }
+    if (type == "array" || type == "object")
+    {
+        try
+        {
+            auto parsed = fastmcpp::Json::parse(raw);
+            if ((type == "array" && parsed.is_array()) || (type == "object" && parsed.is_object()))
+                return parsed;
+        }
+        catch (...)
+        {
+        }
+        throw std::invalid_argument(
+            "Expected " + std::string(type == "array" ? "a JSON array" : "a JSON object") +
+            ", got '" + raw + "'");
+    }
+    return raw;
+}
+
+static fastmcpp::Json event_type_json(const fastmcpp::client::events::EventType& t)
+{
+    fastmcpp::Json j = {{"name", t.name}};
+    if (t.description)
+        j["description"] = *t.description;
+    j["delivery"] = t.delivery;
+    if (t.input_schema)
+        j["inputSchema"] = *t.input_schema;
+    if (t.payload_schema)
+        j["payloadSchema"] = *t.payload_schema;
+    if (t.meta)
+        j["_meta"] = *t.meta;
+    return j;
+}
+
+static int run_events_command(int argc, char** argv)
+{
+    namespace ev = fastmcpp::client::events;
+    std::vector<std::string> args = collect_args(argc, argv, 2);
+    if (args.empty())
+        return events_usage(1);
+    const std::string sub = args.front();
+    args.erase(args.begin());
+    if (sub == "--help" || sub == "-h")
+        return events_usage(0);
+    if (consume_flag(args, "--help") || consume_flag(args, "-h"))
+        return events_usage(0);
+    if (sub != "list" && sub != "watch")
+    {
+        std::cerr << "Unknown events subcommand: " << sub << "\n";
+        return 2;
+    }
+
+    const bool json_output = consume_flag(args, "--json");
+    std::optional<std::string> input_json = consume_flag_value(args, "--input-json");
+    std::optional<std::string> cursor = consume_flag_value(args, "--cursor");
+    std::optional<std::string> max_age = consume_flag_value(args, "--max-age");
+    std::optional<std::string> delivery = consume_flag_value(args, "--delivery");
+    std::optional<std::string> count_flag = consume_flag_value(args, "--count");
+    std::optional<std::string> min_poll = consume_flag_value(args, "--min-poll-interval");
+    auto conn = parse_connection(args);
+    if (!conn)
+    {
+        std::cerr << "Missing connection options. See: fastmcpp events --help\n";
+        return 2;
+    }
+    if (auto bad = reject_unknown_flags(args); !bad.empty())
+    {
+        std::cerr << "Unknown option: " << bad << "\n";
+        return 2;
+    }
+    if (sub == "watch" && args.empty())
+    {
+        std::cerr << "Missing event name.\n\nUsage: fastmcpp events watch <event> [key=value "
+                     "...]\n\nUse `fastmcpp events list` to see event types.\n";
+        return 1;
+    }
+    if (delivery && *delivery != "poll" && *delivery != "push")
+    {
+        std::cerr << "--delivery must be poll or push\n";
+        return 2;
+    }
+
+    try
+    {
+        auto client = make_client_from_connection(*conn);
+        ev::enable(client);
+        client.connect();
+        const auto& exts = client.server_info()->capabilities.extensions;
+        if (!exts || !exts->is_object() || !exts->contains(ev::kExtensionId))
+            throw std::runtime_error("The server does not advertise the Events extension");
+        const auto types = ev::list_events(client);
+
+        if (sub == "list")
+        {
+            if (json_output)
+            {
+                fastmcpp::Json listing = fastmcpp::Json::array();
+                for (const auto& t : types)
+                    listing.push_back(event_type_json(t));
+                std::cout << fastmcpp::Json{{"events", listing}}.dump(2) << "\n";
+                return 0;
+            }
+            std::cout << "Events (" << types.size() << ")\n";
+            for (const auto& t : types)
+            {
+                std::string modes;
+                for (const auto& d : t.delivery)
+                    modes += (modes.empty() ? "" : ", ") + d;
+                std::cout << "  " << safe_text(t.name) << " (" << modes << ")\n";
+                if (t.description)
+                    std::cout << "    " << safe_text(*t.description) << "\n";
+                if (t.input_schema && t.input_schema->contains("properties") &&
+                    (*t.input_schema)["properties"].is_object())
+                    for (const auto& [name, schema] : (*t.input_schema)["properties"].items())
+                        std::cout << "    " << safe_text(name) << ": "
+                                  << safe_text(schema_type_string(schema)) << "\n";
+            }
+            return 0;
+        }
+
+        const std::string name = args.front();
+        args.erase(args.begin());
+        const ev::EventType* type = nullptr;
+        for (const auto& t : types)
+            if (t.name == name)
+                type = &t;
+        if (type == nullptr)
+        {
+            std::vector<std::string> names;
+            for (const auto& t : types)
+                names.push_back(safe_text(t.name));
+            std::sort(names.begin(), names.end());
+            std::string available;
+            for (const auto& n : names)
+                available += (available.empty() ? "" : ", ") + n;
+            std::cerr << "Error: Unknown event " << safe_text(name)
+                      << ". Available: " << (available.empty() ? "none" : available) << "\n";
+            return 1;
+        }
+
+        // A single JSON object argument is the whole argument dict.
+        if (args.size() == 1 && !args[0].empty() && args[0][0] == '{' && !input_json)
+        {
+            input_json = args[0];
+            args.clear();
+        }
+        fastmcpp::Json arguments = fastmcpp::Json::object();
+        if (input_json)
+        {
+            auto parsed = fastmcpp::Json::parse(*input_json);
+            if (!parsed.is_object())
+                throw std::invalid_argument("--input-json must be a JSON object");
+            arguments = parsed;
+        }
+        const fastmcpp::Json properties =
+            type->input_schema && type->input_schema->contains("properties")
+                ? (*type->input_schema)["properties"]
+                : fastmcpp::Json::object();
+        for (const auto& arg : args)
+        {
+            const auto eq = arg.find('=');
+            if (eq == std::string::npos)
+                throw std::invalid_argument("Invalid argument " + arg + " - expected key=value");
+            const std::string key = arg.substr(0, eq);
+            arguments[key] = coerce_cli_value(arg.substr(eq + 1), properties.contains(key)
+                                                                      ? properties[key]
+                                                                      : fastmcpp::Json::object());
+        }
+
+        ev::SubscribeOptions options;
+        options.cursor = cursor;
+        if (max_age)
+            options.max_age_ms = static_cast<long long>(std::stod(*max_age) * 1000);
+        if (min_poll)
+            options.min_poll_interval =
+                std::chrono::milliseconds(static_cast<long long>(std::stod(*min_poll) * 1000));
+        if (delivery)
+            options.delivery = *delivery == "push" ? ev::Delivery::Push : ev::Delivery::Poll;
+        const std::optional<int> count =
+            count_flag ? std::optional<int>(std::stoi(*count_flag)) : std::nullopt;
+
+        ev::EventSubscription subscription(
+            client, name, arguments.empty() ? fastmcpp::Json() : arguments, options);
+        std::cerr << "watching " << safe_text(name) << "; Ctrl-C to stop\n";
+        int seen = 0;
+        std::string failure;
+        try
+        {
+            while (!count || seen < *count)
+            {
+                auto event = subscription.next(std::chrono::seconds(1));
+                if (!event)
+                {
+                    if (subscription.ended())
+                        break;
+                    continue;
+                }
+                ++seen;
+                const auto position = subscription.cursor();
+                if (json_output)
+                {
+                    fastmcpp::Json record = {{"eventId", event->event_id},
+                                             {"name", event->name},
+                                             {"timestamp", event->timestamp},
+                                             {"data", event->data}};
+                    if (event->meta)
+                        record["_meta"] = *event->meta;
+                    record["cursor"] = position ? fastmcpp::Json(*position) : fastmcpp::Json();
+                    std::cout << record.dump() << std::endl;
+                }
+                else
+                {
+                    std::cout << safe_text(event->timestamp) << " " << safe_text(event->name) << " "
+                              << safe_text(event->event_id) << "\n"
+                              << safe_text(event->data.dump(2)) << "\n";
+                    if (position)
+                        std::cout << "cursor " << safe_text(*position) << "\n";
+                    std::cout.flush();
+                }
+            }
+        }
+        catch (const std::exception& e)
+        {
+            failure = e.what();
+        }
+        if (subscription.truncated())
+            std::cerr << "The server skipped events (truncated)\n";
+        if (auto position = subscription.cursor())
+            std::cerr << seen << " event(s); resume with --cursor " << safe_text(*position) << "\n";
+        if (!failure.empty())
+        {
+            std::cerr << "Error: " << safe_text(failure) << "\n";
+            return 1;
+        }
+        return 0;
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "Error: " << safe_text(e.what()) << "\n";
         return 1;
     }
 }
@@ -2022,6 +2393,8 @@ int main(int argc, char** argv)
         return run_install_command(argc, argv);
     if (cmd == "tasks")
         return run_tasks_command(argc, argv);
+    if (cmd == "events")
+        return run_events_command(argc, argv);
     if (cmd == "auth")
         return run_auth_command(argc, argv);
 

@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -61,26 +62,55 @@ class InMemorySubscriptionBus final : public SubscriptionBus,
 
 class ListenHandler;
 
-/// One open `subscriptions/listen` stream, consumed by the transport serving it.
+/// A response stream a transport serves after a handler hands it over:
+/// `subscriptions/listen`, or an extension's streaming method.
 ///
-/// The transport writes ack_frame() first, then each frame next() yields; a
-/// `Final` frame is the graceful-close result and the last frame. next() is
-/// meant for a single consumer thread.
-class ListenStream
+/// The transport writes opening_frame() first when there is one, then each
+/// frame next() yields; a `Final` frame is the closing result and the last
+/// frame. next() is meant for a single consumer thread.
+class ServerStream
 {
   public:
     enum class Next
     {
-        Event,   ///< @p frame holds an event notification.
+        Event,   ///< @p frame holds a notification.
         Final,   ///< @p frame holds the closing result; the stream is over.
         Timeout, ///< Nothing within the wait.
         Aborted, ///< Ended abruptly; write nothing more.
     };
 
-    ~ListenStream();
+    virtual ~ServerStream() = default;
+
+    /// The JSON-RPC id of the request the stream answers.
+    virtual const Json& subscription_id() const = 0;
+
+    /// A frame written before anything next() yields, if any.
+    virtual std::optional<Json> opening_frame() const
+    {
+        return std::nullopt;
+    }
+
+    /// Wait up to @p wait for the next frame.
+    virtual Next next(Json& frame, std::chrono::milliseconds wait) = 0;
+
+    /// The server is shutting down: end the stream as the stream sees fit.
+    virtual void close() = 0;
+
+    /// End abruptly (client gone, transport shutting down): no closing result.
+    virtual void abort() = 0;
+};
+
+/// One open `subscriptions/listen` stream, consumed by the transport serving it.
+///
+/// The ack is the opening frame; close() drains buffered events and then
+/// yields the graceful-close result.
+class ListenStream : public ServerStream
+{
+  public:
+    ~ListenStream() override;
 
     /// The listen request's JSON-RPC id.
-    const Json& subscription_id() const
+    const Json& subscription_id() const override
     {
         return id_;
     }
@@ -94,14 +124,19 @@ class ListenStream
     /// `notifications/subscriptions/acknowledged`, the stream's first frame.
     Json ack_frame() const;
 
+    std::optional<Json> opening_frame() const override
+    {
+        return ack_frame();
+    }
+
     /// Wait up to @p wait for the next frame.
-    Next next(Json& frame, std::chrono::milliseconds wait);
+    Next next(Json& frame, std::chrono::milliseconds wait) override;
 
     /// End gracefully: buffered events drain, then the closing result.
-    void close();
+    void close() override;
 
     /// End abruptly (client gone, transport shutting down): no closing result.
-    void abort();
+    void abort() override;
 
   private:
     friend class ListenHandler;
@@ -172,11 +207,11 @@ class ListenHandler : public std::enable_shared_from_this<ListenHandler>
 /// non-empty URI list; everything else is dropped.
 Json honored_subset(const Json& requested);
 
-/// Result key a base handler answers `subscriptions/listen` with: a token the
-/// transport redeems with claim_listen_stream() for the stream to serve.
+/// Result key a base handler answers with to hand a stream to the transport:
+/// a token the transport redeems with claim_listen_stream().
 inline constexpr const char* kListenStreamResultKey = "fastmcpp/listenStream";
 
-/// True while a transport that can serve a listen stream is dispatching on
+/// True while a transport that can serve a response stream is dispatching on
 /// this thread (set by DualEraHandler::enable_listen_streams()). Server-side
 /// only: never derived from anything the client sent.
 bool listen_streams_available();
@@ -198,11 +233,18 @@ class ListenStreamScope
 void expire_unclaimed_listen_streams();
 
 /// Park @p stream until a transport claims it; returns the handler's reply.
-Json park_listen_stream(const Json& id, std::shared_ptr<ListenStream> stream);
+Json park_listen_stream(const Json& id, std::shared_ptr<ServerStream> stream);
+
+/// Park @p stream until a transport claims it; returns the result object an
+/// extension method handler answers with.
+Json park_server_stream(std::shared_ptr<ServerStream> stream);
 
 /// The stream a handler reply hands over, or null when @p reply is not one.
 /// Claiming removes it from the parking lot.
-std::shared_ptr<ListenStream> claim_listen_stream(const Json& reply);
+std::shared_ptr<ServerStream> claim_listen_stream(const Json& reply);
+
+/// True when @p reply hands a stream over (the transport's to serve).
+bool is_stream_handoff(const Json& reply);
 
 /// Links a FastMCP server's bus to the servers it is mounted on, so list-change
 /// events published on a child also reach clients listening on its parents.

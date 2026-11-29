@@ -47,6 +47,15 @@ inline constexpr const char* kCacheHintKey = "fastmcpp/cacheHint";
 /// HTTP request, for extension methods that check it against their body.
 inline constexpr const char* kNameHeaderMetaKey = "fastmcpp/mcpNameHeader";
 
+/// Key under params._meta carrying the `Mcp-*` headers of a modern-era HTTP
+/// request as `[name, value]` pairs (lowercase names, repeats kept). Present,
+/// possibly empty, exactly when the request came over HTTP.
+inline constexpr const char* kHttpHeadersMetaKey = "fastmcpp/httpHeaders";
+
+/// The headers a request's params carry under kHttpHeadersMetaKey, or nullopt
+/// when it did not come over HTTP.
+std::optional<HeaderList> http_headers_of_request(const Json& params);
+
 /// The wire version a base handler is answering at: the envelope version on
 /// the sessionless era, the negotiated version on the handshake era when the
 /// transport knows it, else empty.
@@ -68,7 +77,10 @@ class DualEraHandler
                             std::shared_ptr<const RequestStateSecurity> request_state = nullptr);
 
     /// Handle a request the transport has routed to the sessionless era.
-    Json handle_modern(const Json& message, const HeaderMap* headers = nullptr) const;
+    /// @p param_headers, for HTTP, holds the request's `Mcp-Param-*` headers
+    /// (lowercase names, repeats kept).
+    Json handle_modern(const Json& message, const HeaderMap* headers = nullptr,
+                       const HeaderList* param_headers = nullptr) const;
 
     /// Handle a request the transport has routed to the handshake era.
     /// @p negotiated_version, when the transport knows it, names the version
@@ -87,10 +99,10 @@ class DualEraHandler
         return base_;
     }
 
-    /// Declare that the calling transport can serve a `subscriptions/listen`
-    /// response stream. A base handler that serves listen then answers it with
-    /// a stream hand-off (server::claim_listen_stream()); without this it
-    /// refuses the request.
+    /// Declare that the calling transport can serve a response stream
+    /// (`subscriptions/listen`, `events/stream`). A base handler that serves
+    /// one then answers it with a stream hand-off (server::claim_listen_stream());
+    /// without this it refuses the request.
     DualEraHandler& enable_listen_streams(bool enabled = true)
     {
         listen_streams_ = enabled;

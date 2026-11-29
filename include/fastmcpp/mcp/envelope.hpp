@@ -13,7 +13,9 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 namespace fastmcpp::mcp
 {
@@ -83,5 +85,47 @@ std::string encode_header_value(const std::string& value);
 /// HTTP status for a JSON-RPC error code on the modern transport; unmapped
 /// codes (including -32603) get @p fallback.
 int http_status_for_error(int code, int fallback = 200);
+
+// ---------------------------------------------------------------------------
+// Mcp-Param-* headers (SEP-2243)
+// ---------------------------------------------------------------------------
+
+/// Schema keyword naming the header a property is mirrored into.
+inline constexpr const char* kXMcpHeaderKey = "x-mcp-header";
+/// Prefix joined to an `x-mcp-header` token to form the header name.
+inline constexpr const char* kMcpParamHeaderPrefix = "Mcp-Param-";
+
+/// HTTP header fields in arrival order; a name may repeat.
+using HeaderList = std::vector<std::pair<std::string, std::string>>;
+
+/// The chain of `properties` keys from a schema's root to a property.
+using PropertyPath = std::vector<std::string>;
+
+/// Each property with an `x-mcp-header` annotation and its token, in the
+/// order the schema walk meets them.
+using XMcpHeaderMap = std::vector<std::pair<PropertyPath, std::string>>;
+
+/// Why an `x-mcp-header` annotation in @p input_schema is invalid, or nullopt
+/// when every annotation is valid (or there is none). An annotation must sit on
+/// a property reached from the root through `properties` keys only, name an
+/// RFC 9110 token, be on an integer, string or boolean property, and be unique
+/// regardless of case.
+std::optional<std::string> find_invalid_x_mcp_header(const Json& input_schema);
+
+/// The annotated properties of @p input_schema. Call only on a schema
+/// find_invalid_x_mcp_header() accepts.
+XMcpHeaderMap x_mcp_header_map(const Json& input_schema);
+
+/// The `Mcp-Param-*` headers a request mirrors from @p arguments: one per
+/// mapped property whose value is a string, number or boolean (booleans as
+/// `true`/`false`), passed through encode_header_value().
+HeaderList mcp_param_headers(const XMcpHeaderMap& header_map, const Json& arguments);
+
+/// Compare a request's `Mcp-Param-*` headers with its body @p arguments; the
+/// first disagreement as a -32020 message, else nullopt. A schema
+/// find_invalid_x_mcp_header() rejects validates nothing.
+std::optional<std::string> validate_mcp_param_headers(const Json& input_schema,
+                                                      const Json& arguments,
+                                                      const HeaderList& headers);
 
 } // namespace fastmcpp::mcp

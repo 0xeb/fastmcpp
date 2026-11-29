@@ -14,7 +14,7 @@
 fastmcpp is a C++ port of [fastmcp](https://github.com/PrefectHQ/fastmcp): MCP servers and clients
 with tools, resources, prompts, providers and middleware, over STDIO, HTTP/SSE and Streamable HTTP.
 
-**Version:** 4.2.6.8. The first three numbers are the fastmcp release it matches; the fourth is a
+**Version:** 4.2.6.9. The first three numbers are the fastmcp release it matches; the fourth is a
 fastmcpp-only fix on top.
 
 ## Features
@@ -45,8 +45,11 @@ fastmcpp-only fix on top.
   PropelAuth, Descope and OCI.
 - Apps (MCP Apps, `io.modelcontextprotocol/ui`): `FastMCPApp` providers, a Prefab UI builder,
   the built-in Approval, Choice, FormInput and FileUpload apps, and Prefab renderer resources.
+- Events (`io.modelcontextprotocol/events`, sessionless protocol): event types with poll and push
+  delivery, in-memory event log, custom readers, and a client with resumable subscriptions.
+  Tool arguments marked `x-mcp-header` travel as `Mcp-Param-*` headers and are checked.
 - `fastmcpp` command-line tool: discover, list and call servers; install server configs; create
-  and validate CIMD documents (`fastmcpp auth cimd`).
+  and validate CIMD documents (`fastmcpp auth cimd`); list and watch events (`fastmcpp events`).
 - Windows, Linux, macOS.
 
 ## Building

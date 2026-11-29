@@ -188,6 +188,23 @@ Json make_error_response(const Json& id, int code, const std::string& message, c
     return Json{{"jsonrpc", "2.0"}, {"id", id}, {"error", error}};
 }
 
+std::optional<HeaderList> http_headers_of_request(const Json& params)
+{
+    if (!params.is_object())
+        return std::nullopt;
+    auto meta = params.find("_meta");
+    if (meta == params.end() || !meta->is_object())
+        return std::nullopt;
+    auto pairs = meta->find(kHttpHeadersMetaKey);
+    if (pairs == meta->end() || !pairs->is_array())
+        return std::nullopt;
+    HeaderList out;
+    for (const auto& pair : *pairs)
+        if (pair.is_array() && pair.size() == 2 && pair[0].is_string() && pair[1].is_string())
+            out.emplace_back(pair[0].get<std::string>(), pair[1].get<std::string>());
+    return out;
+}
+
 std::string wire_version_of_request(const Json& params)
 {
     if (!params.is_object() || !params.contains("_meta") || !params["_meta"].is_object())
@@ -349,7 +366,8 @@ Json DualEraHandler::call_input_required_method(const Json& message, const Json&
     return reply;
 }
 
-Json DualEraHandler::handle_modern(const Json& message, const HeaderMap* headers) const
+Json DualEraHandler::handle_modern(const Json& message, const HeaderMap* headers,
+                                   const HeaderList* param_headers) const
 {
     if (auto invalid = invalid_request_response(message))
         return *invalid;
@@ -373,8 +391,17 @@ Json DualEraHandler::handle_modern(const Json& message, const HeaderMap* headers
         auto name = headers->find(kNameHeader);
         if (name != headers->end())
             private_meta[kNameHeaderMetaKey] = name->second;
+        Json pairs = Json::array();
+        for (const auto& [key, value] : *headers)
+            pairs.push_back(Json::array({key, value}));
+        if (param_headers != nullptr)
+            for (const auto& [key, value] : *param_headers)
+                pairs.push_back(Json::array({key, value}));
+        private_meta[kHttpHeadersMetaKey] = std::move(pairs);
     }
 
+    // A stream hand-off is the transport's to serve, not a result to shape.
+    server::ListenStreamScope scope(listen_streams_);
     Json reply;
     if (method == "server/discover")
         reply = discover(id, env);
@@ -384,17 +411,14 @@ Json DualEraHandler::handle_modern(const Json& message, const HeaderMap* headers
     {
         if (!listen_params_valid(message))
             return make_error_response(id, kInvalidParams, "Invalid request parameters", "");
-        server::ListenStreamScope scope(listen_streams_);
         reply = base_(with_era(message, "modern", private_meta));
-        // A stream hand-off is the transport's to serve, not a result to shape.
-        if (reply.is_object() && reply.contains("result") && reply["result"].is_object() &&
-            reply["result"].contains(server::kListenStreamResultKey))
-            return reply;
     }
     else if (is_input_required_method(method))
         reply = call_input_required_method(message, id, method, private_meta);
     else
         reply = base_(with_era(message, "modern", private_meta));
+    if (server::is_stream_handoff(reply))
+        return reply;
 
     if (!reply.is_object() || !reply.contains("result") || !reply["result"].is_object())
         return reply;

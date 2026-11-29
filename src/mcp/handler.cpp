@@ -413,12 +413,15 @@ static std::optional<fastmcpp::Json> dispatch_extension_method(const FastMCP& ap
         request.mcp_name_header =
             decode_header_value(params["_meta"][kNameHeaderMetaKey].get<std::string>());
     }
+    request.id = id;
+    request.headers = http_headers_of_request(params);
     // Server-private routing facts are not part of what the client sent.
     if (request.params.contains("_meta") && request.params["_meta"].is_object())
     {
         auto& meta = request.params["_meta"];
         meta.erase(kEraMetaKey);
         meta.erase(kNameHeaderMetaKey);
+        meta.erase(kHttpHeadersMetaKey);
         meta.erase(kNegotiatedVersionMetaKey);
     }
 
@@ -2541,6 +2544,66 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
     };
 }
 
+/// On a 2026-07-28 HTTP tools/call, check the request's `Mcp-Param-*` headers
+/// against the called tool's listed input schema before anything else runs
+/// (SEP-2243), answering a disagreement with -32020. A tool that is not listed
+/// is left to dispatch to reject; a listing that fails skips the check.
+static std::function<fastmcpp::Json(const fastmcpp::Json&)>
+with_param_header_check(std::function<std::vector<client::ToolInfo>()> listing,
+                        std::function<fastmcpp::Json(const fastmcpp::Json&)> inner)
+{
+    return [listing = std::move(listing),
+            inner = std::move(inner)](const fastmcpp::Json& message) -> fastmcpp::Json
+    {
+        if (!message.is_object())
+            return inner(message);
+        auto method = message.find("method");
+        auto params_it = message.find("params");
+        if (method == message.end() || *method != "tools/call" || params_it == message.end() ||
+            !params_it->is_object())
+            return inner(message);
+        const fastmcpp::Json& params = *params_it;
+        auto headers = http_headers_of_request(params);
+        if (!headers || !params.contains("name") || !params["name"].is_string())
+            return inner(message);
+        fastmcpp::Json arguments = fastmcpp::Json::object();
+        if (params.contains("arguments") && !params["arguments"].is_null())
+        {
+            if (!params["arguments"].is_object())
+                return inner(message);
+            arguments = params["arguments"];
+            if (arguments.contains("_meta"))
+                arguments.erase("_meta");
+        }
+        const bool has_param_header =
+            std::any_of(headers->begin(), headers->end(), [](const auto& header)
+                        { return header.first.rfind("mcp-param-", 0) == 0; });
+        if (arguments.empty() && !has_param_header)
+            return inner(message);
+        std::optional<fastmcpp::Json> schema;
+        try
+        {
+            const std::string name = params["name"].get<std::string>();
+            for (const auto& tool : listing())
+                if (tool.name == name)
+                {
+                    schema = tool.inputSchema;
+                    break;
+                }
+        }
+        catch (const std::exception&)
+        {
+            return inner(message);
+        }
+        if (!schema)
+            return inner(message);
+        if (auto rejection = validate_mcp_param_headers(*schema, arguments, *headers))
+            return jsonrpc_error(message.contains("id") ? message.at("id") : fastmcpp::Json(),
+                                 kHeaderMismatch, *rejection);
+        return inner(message);
+    };
+}
+
 // FastMCP handler - supports mounted apps with aggregation
 /// Run the registered middleware pipeline around @p core. With no middleware
 /// registered `core` is called directly.
@@ -3450,361 +3513,126 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
         }
     };
 
-    return with_prefab_rebinding(
-        app, with_middleware(app, std::move(core), std::move(session_accessor)));
+    return with_param_header_check(
+        [&app] { return app.list_all_tools_info(); },
+        with_prefab_rebinding(app,
+                              with_middleware(app, std::move(core), std::move(session_accessor))));
 }
 
 // ProxyApp handler - supports proxying to backend server
 std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const ProxyApp& app)
 {
-    return [&app](const fastmcpp::Json& message) -> fastmcpp::Json
-    {
-        if (auto invalid = invalid_request_response(message))
-            return *invalid;
-        try
+    return with_param_header_check(
+        [&app] { return app.list_all_tools(); },
+        [&app](const fastmcpp::Json& message) -> fastmcpp::Json
         {
-            const auto id = message.contains("id") ? message.at("id") : fastmcpp::Json();
-            std::string method = message.value("method", "");
-            fastmcpp::Json params = message.value("params", fastmcpp::Json::object());
-            const std::string session_id = extract_session_id(params);
-
-            if (method == "initialize")
+            if (auto invalid = invalid_request_response(message))
+                return *invalid;
+            try
             {
-                fastmcpp::Json serverInfo = {{"name", app.name()}, {"version", app.version()}};
+                const auto id = message.contains("id") ? message.at("id") : fastmcpp::Json();
+                std::string method = message.value("method", "");
+                fastmcpp::Json params = message.value("params", fastmcpp::Json::object());
+                const std::string session_id = extract_session_id(params);
 
-                // When configured (ProxyAppOptions::validate_on_initialize), forward the
-                // inbound initialize to the upstream so an unreachable backend surfaces as
-                // a JSON-RPC error here instead of failing later on the first tools/list.
-                if (app.validate_on_initialize())
+                if (method == "initialize")
                 {
-                    try
+                    fastmcpp::Json serverInfo = {{"name", app.name()}, {"version", app.version()}};
+
+                    // When configured (ProxyAppOptions::validate_on_initialize), forward the
+                    // inbound initialize to the upstream so an unreachable backend surfaces as
+                    // a JSON-RPC error here instead of failing later on the first tools/list.
+                    if (app.validate_on_initialize())
                     {
-                        auto upstream = app.get_client();
-                        upstream.initialize();
+                        try
+                        {
+                            auto upstream = app.get_client();
+                            upstream.initialize();
+                        }
+                        catch (const std::exception& e)
+                        {
+                            return jsonrpc_error(id, kJsonRpcInternalError, e.what());
+                        }
                     }
-                    catch (const std::exception& e)
-                    {
-                        return jsonrpc_error(id, kJsonRpcInternalError, e.what());
-                    }
+
+                    // Advertise capabilities
+                    fastmcpp::Json capabilities = {{"tools", fastmcpp::Json::object()}};
+                    if (!app.list_all_resources().empty() ||
+                        !app.list_all_resource_templates().empty())
+                        capabilities["resources"] = fastmcpp::Json::object();
+                    if (!app.list_all_prompts().empty())
+                        capabilities["prompts"] = fastmcpp::Json::object();
+                    advertise_ui_extension(capabilities);
+                    // Note: ProxyApp does not propagate experimental_capabilities (that field is
+                    // FastMCP-only); skip advertise_experimental here intentionally.
+
+                    fastmcpp::Json result_obj = {{"protocolVersion", negotiated_version(params)},
+                                                 {"capabilities", capabilities},
+                                                 {"serverInfo", serverInfo}};
+                    if (app.instructions().has_value())
+                        result_obj["instructions"] = *app.instructions();
+                    return fastmcpp::Json{{"jsonrpc", "2.0"}, {"id", id}, {"result", result_obj}};
                 }
 
-                // Advertise capabilities
-                fastmcpp::Json capabilities = {{"tools", fastmcpp::Json::object()}};
-                if (!app.list_all_resources().empty() || !app.list_all_resource_templates().empty())
-                    capabilities["resources"] = fastmcpp::Json::object();
-                if (!app.list_all_prompts().empty())
-                    capabilities["prompts"] = fastmcpp::Json::object();
-                advertise_ui_extension(capabilities);
-                // Note: ProxyApp does not propagate experimental_capabilities (that field is
-                // FastMCP-only); skip advertise_experimental here intentionally.
-
-                fastmcpp::Json result_obj = {{"protocolVersion", negotiated_version(params)},
-                                             {"capabilities", capabilities},
-                                             {"serverInfo", serverInfo}};
-                if (app.instructions().has_value())
-                    result_obj["instructions"] = *app.instructions();
-                return fastmcpp::Json{{"jsonrpc", "2.0"}, {"id", id}, {"result", result_obj}};
-            }
-
-            if (method == "ping")
-            {
-                return fastmcpp::Json{
-                    {"jsonrpc", "2.0"}, {"id", id}, {"result", fastmcpp::Json::object()}};
-            }
-
-            // Tools
-            if (method == "tools/list")
-            {
-                fastmcpp::Json tools_array = fastmcpp::Json::array();
-                for (const auto& tool : app.list_all_tools())
+                if (method == "ping")
                 {
-                    fastmcpp::Json tool_json = {{"name", tool.name},
-                                                {"inputSchema", tool.inputSchema}};
-                    if (tool.description)
-                        tool_json["description"] = *tool.description;
-                    if (tool.title)
-                        tool_json["title"] = *tool.title;
-                    if (tool.outputSchema)
-                        tool_json["outputSchema"] = *tool.outputSchema;
-                    if (tool.execution)
-                        tool_json["execution"] = *tool.execution;
-                    if (tool.icons)
-                    {
-                        fastmcpp::Json icons_array = fastmcpp::Json::array();
-                        for (const auto& icon : *tool.icons)
-                        {
-                            fastmcpp::Json icon_json;
-                            to_json(icon_json, icon);
-                            icons_array.push_back(icon_json);
-                        }
-                        tool_json["icons"] = icons_array;
-                    }
-                    attach_meta_ui(tool_json, tool.app, tool._meta);
-                    attach_fastmcp_meta(tool_json, tool.version, meta_tags(tool._meta));
-                    tools_array.push_back(tool_json);
-                }
-                return fastmcpp::Json{{"jsonrpc", "2.0"},
-                                      {"id", id},
-                                      {"result", fastmcpp::Json{{"tools", tools_array}}}};
-            }
-
-            if (method == "tools/call")
-            {
-                std::string name = params.value("name", "");
-                fastmcpp::Json arguments = params.value("arguments", fastmcpp::Json::object());
-                if (name.empty())
-                    return jsonrpc_error(id, kJsonRpcInvalidParams, "Missing tool name");
-                auto span = telemetry::server_span(
-                    "tool " + name, "tools/call", app.name(), "tool", name,
-                    extract_request_meta(params),
-                    session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
-                try
-                {
-                    auto result = app.invoke_tool(name, arguments);
-
-                    // Convert result to JSON-RPC response
-                    fastmcpp::Json content_array = fastmcpp::Json::array();
-                    for (const auto& content : result.content)
-                    {
-                        if (auto* text = std::get_if<client::TextContent>(&content))
-                        {
-                            content_array.push_back({{"type", "text"}, {"text", text->text}});
-                        }
-                        else if (auto* img = std::get_if<client::ImageContent>(&content))
-                        {
-                            fastmcpp::Json img_json = {{"type", "image"},
-                                                       {"data", img->data},
-                                                       {"mimeType", img->mimeType}};
-                            content_array.push_back(img_json);
-                        }
-                        else if (auto* res = std::get_if<client::EmbeddedResourceContent>(&content))
-                        {
-                            fastmcpp::Json res_json = {{"type", "resource"}, {"uri", res->uri}};
-                            if (!res->text.empty())
-                                res_json["text"] = res->text;
-                            if (res->blob)
-                                res_json["blob"] = *res->blob;
-                            if (res->mimeType)
-                                res_json["mimeType"] = *res->mimeType;
-                            content_array.push_back(res_json);
-                        }
-                    }
-
-                    fastmcpp::Json response_result = {{"content", content_array}};
-                    if (result.isError)
-                        response_result["isError"] = true;
-                    if (result.structuredContent)
-                        response_result["structuredContent"] = *result.structuredContent;
-
                     return fastmcpp::Json{
-                        {"jsonrpc", "2.0"}, {"id", id}, {"result", response_result}};
+                        {"jsonrpc", "2.0"}, {"id", id}, {"result", fastmcpp::Json::object()}};
                 }
-                catch (const NotFoundError& e)
-                {
-                    return jsonrpc_error(id, kJsonRpcInvalidParams, e.what());
-                }
-                catch (const std::exception& e)
-                {
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return jsonrpc_error(id, kJsonRpcInternalError, e.what());
-                }
-            }
 
-            // Resources
-            if (method == "resources/list")
-            {
-                fastmcpp::Json resources_array = fastmcpp::Json::array();
-                for (const auto& res : app.list_all_resources())
+                // Tools
+                if (method == "tools/list")
                 {
-                    fastmcpp::Json res_json = {{"uri", res.uri}, {"name", res.name}};
-                    if (res.description)
-                        res_json["description"] = *res.description;
-                    if (res.mimeType)
-                        res_json["mimeType"] = *res.mimeType;
-                    if (res.title)
-                        res_json["title"] = *res.title;
-                    if (res.annotations)
-                        res_json["annotations"] = *res.annotations;
-                    if (res.icons && !res.icons->empty())
+                    fastmcpp::Json tools_array = fastmcpp::Json::array();
+                    for (const auto& tool : app.list_all_tools())
                     {
-                        fastmcpp::Json icons_json = fastmcpp::Json::array();
-                        for (const auto& icon : *res.icons)
+                        fastmcpp::Json tool_json = {{"name", tool.name},
+                                                    {"inputSchema", tool.inputSchema}};
+                        if (tool.description)
+                            tool_json["description"] = *tool.description;
+                        if (tool.title)
+                            tool_json["title"] = *tool.title;
+                        if (tool.outputSchema)
+                            tool_json["outputSchema"] = *tool.outputSchema;
+                        if (tool.execution)
+                            tool_json["execution"] = *tool.execution;
+                        if (tool.icons)
                         {
-                            fastmcpp::Json icon_obj = {{"src", icon.src}};
-                            if (icon.mime_type)
-                                icon_obj["mimeType"] = *icon.mime_type;
-                            if (icon.sizes)
-                                icon_obj["sizes"] = *icon.sizes;
-                            icons_json.push_back(icon_obj);
+                            fastmcpp::Json icons_array = fastmcpp::Json::array();
+                            for (const auto& icon : *tool.icons)
+                            {
+                                fastmcpp::Json icon_json;
+                                to_json(icon_json, icon);
+                                icons_array.push_back(icon_json);
+                            }
+                            tool_json["icons"] = icons_array;
                         }
-                        res_json["icons"] = icons_json;
+                        attach_meta_ui(tool_json, tool.app, tool._meta);
+                        attach_fastmcp_meta(tool_json, tool.version, meta_tags(tool._meta));
+                        tools_array.push_back(tool_json);
                     }
-                    attach_meta_ui(res_json, res.app, res._meta);
-                    attach_fastmcp_meta(res_json, res.version, meta_tags(res._meta));
-                    resources_array.push_back(res_json);
-                }
-                return fastmcpp::Json{{"jsonrpc", "2.0"},
-                                      {"id", id},
-                                      {"result", fastmcpp::Json{{"resources", resources_array}}}};
-            }
-
-            if (method == "resources/templates/list")
-            {
-                fastmcpp::Json templates_array = fastmcpp::Json::array();
-                for (const auto& templ : app.list_all_resource_templates())
-                {
-                    fastmcpp::Json templ_json = {{"uriTemplate", templ.uriTemplate},
-                                                 {"name", templ.name}};
-                    if (templ.description)
-                        templ_json["description"] = *templ.description;
-                    if (templ.mimeType)
-                        templ_json["mimeType"] = *templ.mimeType;
-                    if (templ.title)
-                        templ_json["title"] = *templ.title;
-                    if (templ.annotations)
-                        templ_json["annotations"] = *templ.annotations;
-                    if (templ.icons && !templ.icons->empty())
-                    {
-                        fastmcpp::Json icons_json = fastmcpp::Json::array();
-                        for (const auto& icon : *templ.icons)
-                        {
-                            fastmcpp::Json icon_obj = {{"src", icon.src}};
-                            if (icon.mime_type)
-                                icon_obj["mimeType"] = *icon.mime_type;
-                            if (icon.sizes)
-                                icon_obj["sizes"] = *icon.sizes;
-                            icons_json.push_back(icon_obj);
-                        }
-                        templ_json["icons"] = icons_json;
-                    }
-                    attach_meta_ui(templ_json, templ.app, templ._meta);
-                    if (templ.parameters)
-                        templ_json["parameters"] = *templ.parameters;
-                    else
-                        templ_json["parameters"] = fastmcpp::Json::object();
-                    // Proxied templates keep the backend's _meta.fastmcp as received.
-                    templates_array.push_back(templ_json);
-                }
-                return fastmcpp::Json{
-                    {"jsonrpc", "2.0"},
-                    {"id", id},
-                    {"result", fastmcpp::Json{{"resourceTemplates", templates_array}}}};
-            }
-
-            if (method == "resources/read")
-            {
-                std::string uri = params.value("uri", "");
-                if (uri.empty())
-                    return jsonrpc_error(id, kJsonRpcInvalidParams, "Missing resource URI");
-                auto span = telemetry::server_span(
-                    "resource " + uri, "resources/read", app.name(), "resource", uri,
-                    extract_request_meta(params),
-                    session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
-                try
-                {
-                    auto result = app.read_resource(uri);
-
-                    fastmcpp::Json contents_array = fastmcpp::Json::array();
-                    for (const auto& content : result.contents)
-                    {
-                        if (auto* text_content = std::get_if<client::TextResourceContent>(&content))
-                        {
-                            fastmcpp::Json content_json = {{"uri", text_content->uri}};
-                            if (text_content->mimeType)
-                                content_json["mimeType"] = *text_content->mimeType;
-                            content_json["text"] = text_content->text;
-                            if (text_content->_meta)
-                                content_json["_meta"] = *text_content->_meta;
-                            contents_array.push_back(content_json);
-                        }
-                        else if (auto* blob_content =
-                                     std::get_if<client::BlobResourceContent>(&content))
-                        {
-                            fastmcpp::Json content_json = {{"uri", blob_content->uri}};
-                            if (blob_content->mimeType)
-                                content_json["mimeType"] = *blob_content->mimeType;
-                            content_json["blob"] = blob_content->blob;
-                            if (blob_content->_meta)
-                                content_json["_meta"] = *blob_content->_meta;
-                            contents_array.push_back(content_json);
-                        }
-                    }
-
                     return fastmcpp::Json{{"jsonrpc", "2.0"},
                                           {"id", id},
-                                          {"result", fastmcpp::Json{{"contents", contents_array}}}};
+                                          {"result", fastmcpp::Json{{"tools", tools_array}}}};
                 }
-                catch (const NotFoundError& e)
-                {
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return resource_not_found(id, uri);
-                }
-                catch (const fastmcpp::ValidationError& e)
-                {
-                    // An unconvertible argument is a client error.
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return jsonrpc_error(id, kJsonRpcInvalidParams, e.what());
-                }
-                catch (const std::exception& e)
-                {
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return jsonrpc_error(id, kJsonRpcInternalError, e.what());
-                }
-            }
 
-            // Prompts
-            if (method == "prompts/list")
-            {
-                fastmcpp::Json prompts_array = fastmcpp::Json::array();
-                for (const auto& prompt : app.list_all_prompts())
+                if (method == "tools/call")
                 {
-                    fastmcpp::Json prompt_json = {{"name", prompt.name}};
-                    if (prompt.description)
-                        prompt_json["description"] = *prompt.description;
-                    if (prompt.arguments)
+                    std::string name = params.value("name", "");
+                    fastmcpp::Json arguments = params.value("arguments", fastmcpp::Json::object());
+                    if (name.empty())
+                        return jsonrpc_error(id, kJsonRpcInvalidParams, "Missing tool name");
+                    auto span = telemetry::server_span(
+                        "tool " + name, "tools/call", app.name(), "tool", name,
+                        extract_request_meta(params),
+                        session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
+                    try
                     {
-                        fastmcpp::Json args_array = fastmcpp::Json::array();
-                        for (const auto& arg : *prompt.arguments)
-                        {
-                            fastmcpp::Json arg_json = {{"name", arg.name},
-                                                       {"required", arg.required}};
-                            if (arg.description)
-                                arg_json["description"] = *arg.description;
-                            args_array.push_back(arg_json);
-                        }
-                        prompt_json["arguments"] = args_array;
-                    }
-                    attach_fastmcp_meta(prompt_json, prompt.version, meta_tags(prompt._meta));
-                    prompts_array.push_back(prompt_json);
-                }
-                return fastmcpp::Json{{"jsonrpc", "2.0"},
-                                      {"id", id},
-                                      {"result", fastmcpp::Json{{"prompts", prompts_array}}}};
-            }
+                        auto result = app.invoke_tool(name, arguments);
 
-            if (method == "prompts/get")
-            {
-                std::string name = params.value("name", "");
-                if (name.empty())
-                    return jsonrpc_error(id, kJsonRpcInvalidParams, "Missing prompt name");
-                auto span = telemetry::server_span(
-                    "prompt " + name, "prompts/get", app.name(), "prompt", name,
-                    extract_request_meta(params),
-                    session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
-                try
-                {
-                    fastmcpp::Json args = params.value("arguments", fastmcpp::Json::object());
-                    auto result = app.get_prompt(name, args);
-
-                    fastmcpp::Json messages_array = fastmcpp::Json::array();
-                    for (const auto& msg : result.messages)
-                    {
+                        // Convert result to JSON-RPC response
                         fastmcpp::Json content_array = fastmcpp::Json::array();
-                        for (const auto& content : msg.content)
+                        for (const auto& content : result.content)
                         {
                             if (auto* text = std::get_if<client::TextContent>(&content))
                             {
@@ -3812,9 +3640,10 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                             }
                             else if (auto* img = std::get_if<client::ImageContent>(&content))
                             {
-                                content_array.push_back({{"type", "image"},
-                                                         {"data", img->data},
-                                                         {"mimeType", img->mimeType}});
+                                fastmcpp::Json img_json = {{"type", "image"},
+                                                           {"data", img->data},
+                                                           {"mimeType", img->mimeType}};
+                                content_array.push_back(img_json);
                             }
                             else if (auto* res =
                                          std::get_if<client::EmbeddedResourceContent>(&content))
@@ -3824,58 +3653,304 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                                     res_json["text"] = res->text;
                                 if (res->blob)
                                     res_json["blob"] = *res->blob;
+                                if (res->mimeType)
+                                    res_json["mimeType"] = *res->mimeType;
                                 content_array.push_back(res_json);
                             }
                         }
 
-                        std::string role_str =
-                            (msg.role == client::Role::Assistant) ? "assistant" : "user";
-                        fastmcpp::Json content_val =
-                            (content_array.size() == 1) ? content_array[0] : content_array;
-                        messages_array.push_back({{"role", role_str}, {"content", content_val}});
+                        fastmcpp::Json response_result = {{"content", content_array}};
+                        if (result.isError)
+                            response_result["isError"] = true;
+                        if (result.structuredContent)
+                            response_result["structuredContent"] = *result.structuredContent;
+
+                        return fastmcpp::Json{
+                            {"jsonrpc", "2.0"}, {"id", id}, {"result", response_result}};
                     }
+                    catch (const NotFoundError& e)
+                    {
+                        return jsonrpc_error(id, kJsonRpcInvalidParams, e.what());
+                    }
+                    catch (const std::exception& e)
+                    {
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return jsonrpc_error(id, kJsonRpcInternalError, e.what());
+                    }
+                }
 
-                    fastmcpp::Json response_result = {{"messages", messages_array}};
-                    if (result.description)
-                        response_result["description"] = *result.description;
-
+                // Resources
+                if (method == "resources/list")
+                {
+                    fastmcpp::Json resources_array = fastmcpp::Json::array();
+                    for (const auto& res : app.list_all_resources())
+                    {
+                        fastmcpp::Json res_json = {{"uri", res.uri}, {"name", res.name}};
+                        if (res.description)
+                            res_json["description"] = *res.description;
+                        if (res.mimeType)
+                            res_json["mimeType"] = *res.mimeType;
+                        if (res.title)
+                            res_json["title"] = *res.title;
+                        if (res.annotations)
+                            res_json["annotations"] = *res.annotations;
+                        if (res.icons && !res.icons->empty())
+                        {
+                            fastmcpp::Json icons_json = fastmcpp::Json::array();
+                            for (const auto& icon : *res.icons)
+                            {
+                                fastmcpp::Json icon_obj = {{"src", icon.src}};
+                                if (icon.mime_type)
+                                    icon_obj["mimeType"] = *icon.mime_type;
+                                if (icon.sizes)
+                                    icon_obj["sizes"] = *icon.sizes;
+                                icons_json.push_back(icon_obj);
+                            }
+                            res_json["icons"] = icons_json;
+                        }
+                        attach_meta_ui(res_json, res.app, res._meta);
+                        attach_fastmcp_meta(res_json, res.version, meta_tags(res._meta));
+                        resources_array.push_back(res_json);
+                    }
                     return fastmcpp::Json{
-                        {"jsonrpc", "2.0"}, {"id", id}, {"result", response_result}};
+                        {"jsonrpc", "2.0"},
+                        {"id", id},
+                        {"result", fastmcpp::Json{{"resources", resources_array}}}};
                 }
-                catch (const NotFoundError& e)
-                {
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return prompt_not_found(id, name, e);
-                }
-                catch (const fastmcpp::ValidationError& e)
-                {
-                    // An unconvertible argument is a client error.
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return jsonrpc_error(id, kJsonRpcInvalidParams, e.what());
-                }
-                catch (const std::exception& e)
-                {
-                    if (span.active())
-                        span.span().record_exception(e.what());
-                    return jsonrpc_error(id, kJsonRpcInternalError, e.what());
-                }
-            }
 
-            return jsonrpc_error(id, kJsonRpcMethodNotFound,
-                                 std::string("Method '") + method + "' not found");
-        }
-        catch (const fastmcpp::McpError& e)
-        {
-            return mcp_error_response(message.value("id", fastmcpp::Json()), e);
-        }
-        catch (const std::exception& e)
-        {
-            return jsonrpc_error(message.value("id", fastmcpp::Json()), kJsonRpcInternalError,
-                                 e.what());
-        }
-    };
+                if (method == "resources/templates/list")
+                {
+                    fastmcpp::Json templates_array = fastmcpp::Json::array();
+                    for (const auto& templ : app.list_all_resource_templates())
+                    {
+                        fastmcpp::Json templ_json = {{"uriTemplate", templ.uriTemplate},
+                                                     {"name", templ.name}};
+                        if (templ.description)
+                            templ_json["description"] = *templ.description;
+                        if (templ.mimeType)
+                            templ_json["mimeType"] = *templ.mimeType;
+                        if (templ.title)
+                            templ_json["title"] = *templ.title;
+                        if (templ.annotations)
+                            templ_json["annotations"] = *templ.annotations;
+                        if (templ.icons && !templ.icons->empty())
+                        {
+                            fastmcpp::Json icons_json = fastmcpp::Json::array();
+                            for (const auto& icon : *templ.icons)
+                            {
+                                fastmcpp::Json icon_obj = {{"src", icon.src}};
+                                if (icon.mime_type)
+                                    icon_obj["mimeType"] = *icon.mime_type;
+                                if (icon.sizes)
+                                    icon_obj["sizes"] = *icon.sizes;
+                                icons_json.push_back(icon_obj);
+                            }
+                            templ_json["icons"] = icons_json;
+                        }
+                        attach_meta_ui(templ_json, templ.app, templ._meta);
+                        if (templ.parameters)
+                            templ_json["parameters"] = *templ.parameters;
+                        else
+                            templ_json["parameters"] = fastmcpp::Json::object();
+                        // Proxied templates keep the backend's _meta.fastmcp as received.
+                        templates_array.push_back(templ_json);
+                    }
+                    return fastmcpp::Json{
+                        {"jsonrpc", "2.0"},
+                        {"id", id},
+                        {"result", fastmcpp::Json{{"resourceTemplates", templates_array}}}};
+                }
+
+                if (method == "resources/read")
+                {
+                    std::string uri = params.value("uri", "");
+                    if (uri.empty())
+                        return jsonrpc_error(id, kJsonRpcInvalidParams, "Missing resource URI");
+                    auto span = telemetry::server_span(
+                        "resource " + uri, "resources/read", app.name(), "resource", uri,
+                        extract_request_meta(params),
+                        session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
+                    try
+                    {
+                        auto result = app.read_resource(uri);
+
+                        fastmcpp::Json contents_array = fastmcpp::Json::array();
+                        for (const auto& content : result.contents)
+                        {
+                            if (auto* text_content =
+                                    std::get_if<client::TextResourceContent>(&content))
+                            {
+                                fastmcpp::Json content_json = {{"uri", text_content->uri}};
+                                if (text_content->mimeType)
+                                    content_json["mimeType"] = *text_content->mimeType;
+                                content_json["text"] = text_content->text;
+                                if (text_content->_meta)
+                                    content_json["_meta"] = *text_content->_meta;
+                                contents_array.push_back(content_json);
+                            }
+                            else if (auto* blob_content =
+                                         std::get_if<client::BlobResourceContent>(&content))
+                            {
+                                fastmcpp::Json content_json = {{"uri", blob_content->uri}};
+                                if (blob_content->mimeType)
+                                    content_json["mimeType"] = *blob_content->mimeType;
+                                content_json["blob"] = blob_content->blob;
+                                if (blob_content->_meta)
+                                    content_json["_meta"] = *blob_content->_meta;
+                                contents_array.push_back(content_json);
+                            }
+                        }
+
+                        return fastmcpp::Json{
+                            {"jsonrpc", "2.0"},
+                            {"id", id},
+                            {"result", fastmcpp::Json{{"contents", contents_array}}}};
+                    }
+                    catch (const NotFoundError& e)
+                    {
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return resource_not_found(id, uri);
+                    }
+                    catch (const fastmcpp::ValidationError& e)
+                    {
+                        // An unconvertible argument is a client error.
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return jsonrpc_error(id, kJsonRpcInvalidParams, e.what());
+                    }
+                    catch (const std::exception& e)
+                    {
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return jsonrpc_error(id, kJsonRpcInternalError, e.what());
+                    }
+                }
+
+                // Prompts
+                if (method == "prompts/list")
+                {
+                    fastmcpp::Json prompts_array = fastmcpp::Json::array();
+                    for (const auto& prompt : app.list_all_prompts())
+                    {
+                        fastmcpp::Json prompt_json = {{"name", prompt.name}};
+                        if (prompt.description)
+                            prompt_json["description"] = *prompt.description;
+                        if (prompt.arguments)
+                        {
+                            fastmcpp::Json args_array = fastmcpp::Json::array();
+                            for (const auto& arg : *prompt.arguments)
+                            {
+                                fastmcpp::Json arg_json = {{"name", arg.name},
+                                                           {"required", arg.required}};
+                                if (arg.description)
+                                    arg_json["description"] = *arg.description;
+                                args_array.push_back(arg_json);
+                            }
+                            prompt_json["arguments"] = args_array;
+                        }
+                        attach_fastmcp_meta(prompt_json, prompt.version, meta_tags(prompt._meta));
+                        prompts_array.push_back(prompt_json);
+                    }
+                    return fastmcpp::Json{{"jsonrpc", "2.0"},
+                                          {"id", id},
+                                          {"result", fastmcpp::Json{{"prompts", prompts_array}}}};
+                }
+
+                if (method == "prompts/get")
+                {
+                    std::string name = params.value("name", "");
+                    if (name.empty())
+                        return jsonrpc_error(id, kJsonRpcInvalidParams, "Missing prompt name");
+                    auto span = telemetry::server_span(
+                        "prompt " + name, "prompts/get", app.name(), "prompt", name,
+                        extract_request_meta(params),
+                        session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
+                    try
+                    {
+                        fastmcpp::Json args = params.value("arguments", fastmcpp::Json::object());
+                        auto result = app.get_prompt(name, args);
+
+                        fastmcpp::Json messages_array = fastmcpp::Json::array();
+                        for (const auto& msg : result.messages)
+                        {
+                            fastmcpp::Json content_array = fastmcpp::Json::array();
+                            for (const auto& content : msg.content)
+                            {
+                                if (auto* text = std::get_if<client::TextContent>(&content))
+                                {
+                                    content_array.push_back(
+                                        {{"type", "text"}, {"text", text->text}});
+                                }
+                                else if (auto* img = std::get_if<client::ImageContent>(&content))
+                                {
+                                    content_array.push_back({{"type", "image"},
+                                                             {"data", img->data},
+                                                             {"mimeType", img->mimeType}});
+                                }
+                                else if (auto* res =
+                                             std::get_if<client::EmbeddedResourceContent>(&content))
+                                {
+                                    fastmcpp::Json res_json = {{"type", "resource"},
+                                                               {"uri", res->uri}};
+                                    if (!res->text.empty())
+                                        res_json["text"] = res->text;
+                                    if (res->blob)
+                                        res_json["blob"] = *res->blob;
+                                    content_array.push_back(res_json);
+                                }
+                            }
+
+                            std::string role_str =
+                                (msg.role == client::Role::Assistant) ? "assistant" : "user";
+                            fastmcpp::Json content_val =
+                                (content_array.size() == 1) ? content_array[0] : content_array;
+                            messages_array.push_back(
+                                {{"role", role_str}, {"content", content_val}});
+                        }
+
+                        fastmcpp::Json response_result = {{"messages", messages_array}};
+                        if (result.description)
+                            response_result["description"] = *result.description;
+
+                        return fastmcpp::Json{
+                            {"jsonrpc", "2.0"}, {"id", id}, {"result", response_result}};
+                    }
+                    catch (const NotFoundError& e)
+                    {
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return prompt_not_found(id, name, e);
+                    }
+                    catch (const fastmcpp::ValidationError& e)
+                    {
+                        // An unconvertible argument is a client error.
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return jsonrpc_error(id, kJsonRpcInvalidParams, e.what());
+                    }
+                    catch (const std::exception& e)
+                    {
+                        if (span.active())
+                            span.span().record_exception(e.what());
+                        return jsonrpc_error(id, kJsonRpcInternalError, e.what());
+                    }
+                }
+
+                return jsonrpc_error(id, kJsonRpcMethodNotFound,
+                                     std::string("Method '") + method + "' not found");
+            }
+            catch (const fastmcpp::McpError& e)
+            {
+                return mcp_error_response(message.value("id", fastmcpp::Json()), e);
+            }
+            catch (const std::exception& e)
+            {
+                return jsonrpc_error(message.value("id", fastmcpp::Json()), kJsonRpcInternalError,
+                                     e.what());
+            }
+        });
 }
 
 // Helper to create a SamplingCallback from a ServerSession
@@ -4379,8 +4454,10 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                                  e.what());
         }
     };
-    return with_prefab_rebinding(
-        app, with_middleware(app, std::move(core), std::move(session_accessor)));
+    return with_param_header_check(
+        [&app] { return app.list_all_tools_info(); },
+        with_prefab_rebinding(app,
+                              with_middleware(app, std::move(core), std::move(session_accessor))));
 }
 
 std::function<fastmcpp::Json(const fastmcpp::Json&)>

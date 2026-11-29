@@ -1,9 +1,17 @@
 #include "fastmcpp/mcp/envelope.hpp"
 
+#include "../internal/pyjson.hpp"
+#include "../internal/pyurl.hpp"
 #include "fastmcpp/protocol.hpp"
 #include "fastmcpp/util/pagination.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <set>
+#include <string_view>
 #include <vector>
 
 namespace fastmcpp::mcp
@@ -243,6 +251,372 @@ int http_status_for_error(int code, int fallback)
     default:
         return fallback;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Mcp-Param-* headers
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+struct Position
+{
+    std::optional<PropertyPath> path; ///< nullopt once off the `properties` chain
+    const Json* schema;
+};
+
+// Every schema position of @p root, as the reference walks them: an explicit
+// stack, applicator keywords only, `$ref` never followed.
+std::vector<Position> walk_schema_positions(const Json& root)
+{
+    static const std::set<std::string> single = {"items",
+                                                 "contains",
+                                                 "unevaluatedItems",
+                                                 "additionalProperties",
+                                                 "propertyNames",
+                                                 "unevaluatedProperties",
+                                                 "not",
+                                                 "if",
+                                                 "then",
+                                                 "else",
+                                                 "contentSchema"};
+    static const std::set<std::string> list = {"allOf", "anyOf", "oneOf", "prefixItems"};
+    static const std::set<std::string> map = {"patternProperties", "dependentSchemas", "$defs",
+                                              "definitions"};
+    std::vector<Position> out;
+    std::vector<Position> stack{{PropertyPath{}, &root}};
+    while (!stack.empty())
+    {
+        Position pos = std::move(stack.back());
+        stack.pop_back();
+        if (!pos.schema->is_object())
+            continue;
+        out.push_back(pos);
+        for (const auto& [kw, val] : pos.schema->items())
+        {
+            if (kw == "properties" && val.is_object())
+            {
+                for (const auto& [name, sub] : val.items())
+                {
+                    std::optional<PropertyPath> child;
+                    if (pos.path)
+                    {
+                        child = *pos.path;
+                        child->push_back(name);
+                    }
+                    stack.push_back({std::move(child), &sub});
+                }
+            }
+            else if (single.count(kw))
+            {
+                stack.push_back({std::nullopt, &val});
+            }
+            else if (list.count(kw) && val.is_array())
+            {
+                for (const auto& sub : val)
+                    stack.push_back({std::nullopt, &sub});
+            }
+            else if (map.count(kw) && val.is_object())
+            {
+                for (const auto& [name, sub] : val.items())
+                {
+                    (void)name;
+                    stack.push_back({std::nullopt, &sub});
+                }
+            }
+        }
+    }
+    return out;
+}
+
+bool is_rfc9110_token(const std::string& s)
+{
+    if (s.empty())
+        return false;
+    for (const char ch : s)
+    {
+        const auto c = static_cast<unsigned char>(ch);
+        if (std::isalnum(c) && c < 0x80)
+            continue;
+        if (std::string_view("!#$%&'*+-.^_`|~").find(ch) == std::string_view::npos)
+            return false;
+    }
+    return true;
+}
+
+std::string py_type_name(const Json& v)
+{
+    switch (v.type())
+    {
+    case Json::value_t::boolean:
+        return "bool";
+    case Json::value_t::number_integer:
+    case Json::value_t::number_unsigned:
+        return "int";
+    case Json::value_t::number_float:
+        return "float";
+    case Json::value_t::string:
+        return "str";
+    case Json::value_t::array:
+        return "list";
+    case Json::value_t::object:
+        return "dict";
+    default:
+        return "NoneType";
+    }
+}
+
+std::string dotted(const PropertyPath& path)
+{
+    std::string out;
+    for (std::size_t i = 0; i < path.size(); ++i)
+        out += (i ? "." : "") + path[i];
+    return out;
+}
+
+std::string lower(std::string s)
+{
+    for (auto& c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// The value at @p path in @p arguments; null when a step is missing or not an
+// object (a JSON null reads as absent too).
+const Json* value_at_path(const Json& arguments, const PropertyPath& path)
+{
+    const Json* node = &arguments;
+    for (const auto& key : path)
+    {
+        if (!node->is_object())
+            return nullptr;
+        auto it = node->find(key);
+        if (it == node->end())
+            return nullptr;
+        node = &*it;
+    }
+    return node->is_null() ? nullptr : node;
+}
+
+// How a client mirrors @p value into a header, or nullopt when it has no
+// rendering (Python's str() of the value).
+std::optional<std::string> render_header_scalar(const Json& value)
+{
+    if (value.is_boolean())
+        return value.get<bool>() ? "true" : "false";
+    if (value.is_string())
+        return value.get<std::string>();
+    if (value.is_number_integer())
+        return value.dump();
+    if (value.is_number_float())
+        return internal::pyjson::float_repr(value.get<double>());
+    return std::nullopt;
+}
+
+// The decimal digits of an integral value, sign first, without leading zeros.
+std::string integer_text(const Json& value)
+{
+    if (value.is_number_integer())
+        return value.dump();
+    const double d = value.get<double>();
+    if (std::fabs(d) < 9.2e18)
+        return std::to_string(static_cast<long long>(d));
+    char buf[400];
+    std::snprintf(buf, sizeof(buf), "%.0f", d);
+    return buf;
+}
+
+bool canonical_decimal(const std::string& s)
+{
+    std::size_t i = s.size() > 0 && s[0] == '-' ? 1 : 0;
+    const std::size_t whole_begin = i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+        ++i;
+    if (i == whole_begin)
+        return false;
+    if (i == s.size())
+        return true;
+    if (s[i] != '.')
+        return false;
+    const std::size_t frac_begin = ++i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+        ++i;
+    return i > frac_begin && i == s.size();
+}
+
+bool param_value_matches(const Json& prop_type, const Json& value, const std::string& rendered,
+                         const std::string& decoded)
+{
+    const bool integral = value.is_number_integer() ||
+                          (value.is_number_float() && std::isfinite(value.get<double>()) &&
+                           std::floor(value.get<double>()) == value.get<double>());
+    if (prop_type == "integer" && !value.is_boolean() && integral && canonical_decimal(decoded))
+    {
+        const auto dot = decoded.find('.');
+        if (dot != std::string::npos &&
+            decoded.find_first_not_of('0', dot + 1) != std::string::npos)
+            return false;
+        std::string whole = decoded.substr(0, dot);
+        const bool negative = !whole.empty() && whole[0] == '-';
+        if (negative)
+            whole.erase(0, 1);
+        const auto nz = whole.find_first_not_of('0');
+        whole = nz == std::string::npos ? "0" : whole.substr(nz);
+        if (negative && whole != "0")
+            whole.insert(0, "-");
+        return whole == integer_text(value);
+    }
+    return decoded == rendered;
+}
+
+} // namespace
+
+std::optional<std::string> find_invalid_x_mcp_header(const Json& input_schema)
+{
+    using internal::pyurl::py_repr;
+    std::map<std::string, std::string> seen;
+    for (const auto& [path, schema] : walk_schema_positions(input_schema))
+    {
+        auto it = schema->find(kXMcpHeaderKey);
+        if (it == schema->end())
+            continue;
+        if (!path || path->empty())
+            return std::string(kXMcpHeaderKey) +
+                   " found at a schema position not reachable via a pure `properties` chain";
+        const std::string where = dotted(*path);
+        const Json& header = *it;
+        if (!header.is_string())
+            return "property " + py_repr(where) + ": " + kXMcpHeaderKey +
+                   " must be a string, not " + py_type_name(header);
+        const std::string token = header.get<std::string>();
+        if (!is_rfc9110_token(token))
+            return "property " + py_repr(where) + ": " + kXMcpHeaderKey + " " + py_repr(token) +
+                   " is not an RFC 9110 token";
+        auto type = schema->find("type");
+        const Json prop_type = type == schema->end() ? Json() : *type;
+        if (!prop_type.is_string())
+            return "property " + py_repr(where) + ": " + kXMcpHeaderKey +
+                   " is only permitted on integer/string/boolean properties (the type keyword "
+                   "is " +
+                   py_type_name(prop_type) + ", not a string)";
+        const std::string t = prop_type.get<std::string>();
+        if (t != "string" && t != "integer" && t != "boolean")
+            return "property " + py_repr(where) + ": " + kXMcpHeaderKey +
+                   " is only permitted on integer/string/boolean properties (got " + py_repr(t) +
+                   ")";
+        const std::string key = lower(token);
+        if (auto prior = seen.find(key); prior != seen.end())
+            return std::string(kXMcpHeaderKey) + " " + py_repr(token) + " on property " +
+                   py_repr(where) + " duplicates property " + py_repr(prior->second);
+        seen[key] = where;
+    }
+    return std::nullopt;
+}
+
+XMcpHeaderMap x_mcp_header_map(const Json& input_schema)
+{
+    XMcpHeaderMap out;
+    for (const auto& [path, schema] : walk_schema_positions(input_schema))
+    {
+        if (!path || path->empty())
+            continue;
+        auto it = schema->find(kXMcpHeaderKey);
+        if (it == schema->end() || !it->is_string())
+            continue;
+        // A later position with the same path replaces the earlier one, as a
+        // dict keyed by path does.
+        auto existing = std::find_if(out.begin(), out.end(),
+                                     [&](const auto& entry) { return entry.first == *path; });
+        if (existing != out.end())
+            existing->second = it->get<std::string>();
+        else
+            out.emplace_back(*path, it->get<std::string>());
+    }
+    return out;
+}
+
+HeaderList mcp_param_headers(const XMcpHeaderMap& header_map, const Json& arguments)
+{
+    HeaderList headers;
+    for (const auto& [path, token] : header_map)
+    {
+        const Json* value = value_at_path(arguments, path);
+        if (value == nullptr)
+            continue;
+        auto rendered = render_header_scalar(*value);
+        if (!rendered)
+            continue;
+        const std::string name = kMcpParamHeaderPrefix + token;
+        auto it = std::find_if(headers.begin(), headers.end(),
+                               [&](const auto& h) { return h.first == name; });
+        if (it != headers.end())
+            it->second = encode_header_value(*rendered);
+        else
+            headers.emplace_back(name, encode_header_value(*rendered));
+    }
+    return headers;
+}
+
+std::optional<std::string> validate_mcp_param_headers(const Json& input_schema,
+                                                      const Json& arguments,
+                                                      const HeaderList& headers)
+{
+    using internal::pyurl::py_repr;
+    if (find_invalid_x_mcp_header(input_schema))
+        return std::nullopt;
+    std::map<std::string, std::string> folded;
+    std::set<std::string> duplicated;
+    for (const auto& [name, value] : headers)
+    {
+        const std::string key = lower(name);
+        if (folded.count(key))
+            duplicated.insert(key);
+        folded[key] = value;
+    }
+    for (const auto& [path, schema] : walk_schema_positions(input_schema))
+    {
+        if (!path || path->empty())
+            continue;
+        auto annotation = schema->find(kXMcpHeaderKey);
+        if (annotation == schema->end() || !annotation->is_string())
+            continue;
+        const std::string header_name = kMcpParamHeaderPrefix + annotation->get<std::string>();
+        const std::string key = lower(header_name);
+        auto raw = folded.find(key);
+        const bool present = raw != folded.end();
+        const Json* value = value_at_path(arguments, *path);
+        const std::string argument = py_repr(dotted(*path));
+        if (present && duplicated.count(key))
+            return header_name + " header appears more than once";
+        if (value == nullptr)
+        {
+            if (present)
+                return header_name + " header is present but the request body's " + argument +
+                       " argument is absent";
+            continue;
+        }
+        auto rendered = render_header_scalar(*value);
+        if (!rendered)
+        {
+            if (present)
+                return header_name + " header does not match the request body's " + argument +
+                       " argument";
+            continue;
+        }
+        if (!present)
+            return header_name + " header is missing but the request body's " + argument +
+                   " argument is present";
+        auto decoded = decode_header_value(raw->second);
+        if (!decoded)
+            return header_name + " header carries a malformed base64 sentinel value";
+        auto type = schema->find("type");
+        if (!param_value_matches(type == schema->end() ? Json() : *type, *value, *rendered,
+                                 *decoded))
+            return header_name + " header does not match the request body's " + argument +
+                   " argument";
+    }
+    return std::nullopt;
 }
 
 } // namespace fastmcpp::mcp

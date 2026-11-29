@@ -4,7 +4,7 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
 endif()
 # major.minor.patch = upstream fastmcp parity level; optional 4th = local revision.
-project(fastmcpp VERSION 4.2.6.8 LANGUAGES CXX)
+project(fastmcpp VERSION 4.2.6.9 LANGUAGES CXX)
 
 # Empty for a 3-component version, which would expand to FASTMCPP_VERSION_TWEAK=.
 if(NOT DEFINED PROJECT_VERSION_TWEAK OR PROJECT_VERSION_TWEAK STREQUAL "")
@@ -42,6 +42,7 @@ add_library(fastmcpp_core STATIC
     src/util/fernet.cpp
     src/internal/pyurl.cpp
     src/internal/pyjson.cpp
+    src/internal/pylax.cpp
     src/internal/pydate.cpp
     src/internal/pystr.cpp
     src/apps/config.cpp
@@ -82,6 +83,7 @@ add_library(fastmcpp_core STATIC
     src/server/extension.cpp
     src/server/tasks_extension.cpp
     src/server/subscriptions.cpp
+    src/server/events.cpp
     src/server/completions.cpp
     src/skills/frontmatter.cpp
     src/skills/provider.cpp

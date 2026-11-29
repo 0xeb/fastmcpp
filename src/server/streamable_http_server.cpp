@@ -126,8 +126,9 @@ void StreamableHttpServerWrapper::handle_modern_post(const httplib::Request& req
         return;
     }
 
-    // A listen response IS a notification stream, never JSON.
-    if (decoded["method"] == "subscriptions/listen" && !has_sse)
+    // A listen or events/stream response IS a notification stream, never JSON.
+    if ((decoded["method"] == "subscriptions/listen" || decoded["method"] == "events/stream") &&
+        !has_sse)
     {
         res.status = 406;
         return;
@@ -165,11 +166,51 @@ void StreamableHttpServerWrapper::handle_modern_post(const httplib::Request& req
     }
 
     Json reply;
+    // Every Mcp-Param-* header, repeats kept, for the handler to check against
+    // the arguments. httplib percent-decodes values as it does Mcp-Name, so a
+    // value that only matches an argument string once decoded is restored.
+    mcp::HeaderList param_headers;
+    {
+        std::vector<std::string> strings;
+        if (decoded.contains("params") && decoded["params"].is_object() &&
+            decoded["params"].contains("arguments"))
+        {
+            std::vector<const Json*> stack{&decoded["params"]["arguments"]};
+            while (!stack.empty())
+            {
+                const Json* node = stack.back();
+                stack.pop_back();
+                if (node->is_string())
+                    strings.push_back(node->get<std::string>());
+                else if (node->is_structured())
+                    for (const auto& child : *node)
+                        stack.push_back(&child);
+            }
+        }
+        for (const auto& [name, value] : req.headers)
+        {
+            std::string key = name;
+            std::transform(key.begin(), key.end(), key.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (key.rfind("mcp-param-", 0) != 0)
+                continue;
+            std::string restored = value;
+            if (std::find(strings.begin(), strings.end(), value) == strings.end())
+                for (const auto& s : strings)
+                    if (mcp::encode_header_value(s) == s &&
+                        httplib::detail::decode_url(s, false) == value)
+                    {
+                        restored = s;
+                        break;
+                    }
+            param_headers.emplace_back(std::move(key), std::move(restored));
+        }
+    }
     try
     {
         reply = mcp::DualEraHandler(handler_, request_state_security_)
                     .enable_listen_streams()
-                    .handle_modern(decoded, &headers);
+                    .handle_modern(decoded, &headers, &param_headers);
     }
     catch (const fastmcpp::NotFoundError& e)
     {
@@ -213,7 +254,7 @@ size_t StreamableHttpServerWrapper::max_listen_streams() const
     return worker_threads_ > reserve ? worker_threads_ - reserve : 0;
 }
 
-void StreamableHttpServerWrapper::serve_listen_stream(std::shared_ptr<ListenStream> stream,
+void StreamableHttpServerWrapper::serve_listen_stream(std::shared_ptr<ServerStream> stream,
                                                       const httplib::Request& req,
                                                       httplib::Response& res)
 {
@@ -251,7 +292,8 @@ void StreamableHttpServerWrapper::serve_listen_stream(std::shared_ptr<ListenStre
             if (!state->acked)
             {
                 state->acked = true;
-                return write_frame(stream->ack_frame());
+                if (auto opening = stream->opening_frame())
+                    return write_frame(*opening);
             }
             // Short waits keep httplib's liveness and shutdown checks running.
             const auto since = std::chrono::steady_clock::now() - state->last_write;
@@ -261,16 +303,16 @@ void StreamableHttpServerWrapper::serve_listen_stream(std::shared_ptr<ListenStre
             Json frame;
             switch (stream->next(frame, wait))
             {
-            case ListenStream::Next::Event:
+            case ServerStream::Next::Event:
                 return write_frame(frame);
-            case ListenStream::Next::Final:
+            case ServerStream::Next::Final:
                 if (!write_frame(frame))
                     return false;
                 sink.done();
                 return true;
-            case ListenStream::Next::Aborted:
+            case ServerStream::Next::Aborted:
                 return false;
-            case ListenStream::Next::Timeout:
+            case ServerStream::Next::Timeout:
                 break;
             }
             if (std::chrono::steady_clock::now() - state->last_write >= ping_interval)
@@ -820,7 +862,7 @@ bool StreamableHttpServerWrapper::start()
 
 void StreamableHttpServerWrapper::close_listen_streams(std::chrono::milliseconds wait)
 {
-    std::vector<std::shared_ptr<ListenStream>> live;
+    std::vector<std::shared_ptr<ServerStream>> live;
     {
         std::lock_guard<std::mutex> lock(listen_mutex_);
         for (const auto& weak : listen_streams_)

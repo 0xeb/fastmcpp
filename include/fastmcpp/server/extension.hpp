@@ -11,6 +11,7 @@
 ///          hook: an extension that owns resources (worker threads, say) starts
 ///          them lazily and releases them in its destructor.
 
+#include "fastmcpp/mcp/envelope.hpp"
 #include "fastmcpp/types.hpp"
 
 #include <functional>
@@ -32,6 +33,8 @@ namespace fastmcpp::server
 struct ExtensionRequest
 {
     std::string method;
+    /// The request's JSON-RPC id.
+    Json id;
     /// The request params as the client sent them (including `_meta`).
     Json params = Json::object();
     /// The wire version of the request: the envelope version on the 2026-07-28
@@ -45,6 +48,9 @@ struct ExtensionRequest
     std::optional<std::string> mcp_name_header;
     /// True when the request had an `Mcp-Name` header (even an undecodable one).
     bool has_mcp_name_header{false};
+    /// The `Mcp-*` headers of a 2026-07-28 HTTP request (lowercase names, in
+    /// arrival order, repeats kept); nullopt for transports without headers.
+    std::optional<mcp::HeaderList> headers;
 
     /// The settings the client declared for extension @p identifier in this
     /// request's `_meta`, or nullopt when it did not opt the extension in.
