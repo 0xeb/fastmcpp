@@ -70,6 +70,7 @@ struct ToolInfo
     std::optional<fastmcpp::Json> outputSchema;       ///< JSON Schema for structured output
     std::optional<fastmcpp::Json> execution;          ///< Execution config (SEP-1686)
     std::optional<std::vector<fastmcpp::Icon>> icons; ///< Icons for UI display
+    std::optional<fastmcpp::Json> annotations;        ///< Behaviour hints (ToolAnnotations)
     std::optional<fastmcpp::AppConfig> app;           ///< MCP Apps metadata (_meta.ui)
     std::optional<fastmcpp::Json> _meta;              ///< Protocol metadata
 };
@@ -377,6 +378,8 @@ inline void from_json(const fastmcpp::Json& j, AudioContent& c)
 inline void to_json(fastmcpp::Json& j, const ToolInfo& t)
 {
     j = fastmcpp::Json{{"name", t.name}, {"inputSchema", t.inputSchema}};
+    if (t.annotations)
+        j["annotations"] = *t.annotations;
     if (t.title)
         j["title"] = *t.title;
     if (t.description)
@@ -403,6 +406,8 @@ inline void from_json(const fastmcpp::Json& j, ToolInfo& t)
     if (j.contains("description"))
         t.description = j["description"].get<std::string>();
     t.inputSchema = j.value("inputSchema", fastmcpp::Json::object());
+    if (j.contains("annotations") && j["annotations"].is_object())
+        t.annotations = j["annotations"];
     if (j.contains("outputSchema"))
         t.outputSchema = j["outputSchema"];
     if (j.contains("execution"))

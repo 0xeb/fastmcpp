@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -527,6 +528,10 @@ class FastMCP
     /// List all tools as ToolInfo (works for both direct and proxy mounts)
     std::vector<client::ToolInfo> list_all_tools_info() const;
 
+    /// The same, and with @p include_shadowed also every tool another tool of
+    /// the same name hides.
+    std::vector<client::ToolInfo> list_all_tools_info(bool include_shadowed) const;
+
     /// List all resources including from mounted apps
     std::vector<resources::Resource> list_all_resources() const;
 
@@ -542,6 +547,10 @@ class FastMCP
 
     /// Invoke a tool by name (handles prefixed routing)
     Json invoke_tool(const std::string& name, const Json& args, bool enforce_timeout = true) const;
+
+    /// The Prefab renderer resource served at @p uri, a renderer URI or a
+    /// tool's hashed resource URI, or nullopt when no Prefab tool here has one.
+    std::optional<resources::Resource> synthesize_prefab_resource(const std::string& uri) const;
 
     /// Read a resource by URI (handles prefixed routing)
     resources::ResourceContent read_resource(const std::string& uri,
@@ -565,8 +574,9 @@ class FastMCP
     std::vector<ProxyMountedApp> proxy_mounted_;
     std::vector<CustomRoute> custom_routes_;
     std::shared_ptr<server::auth::AuthProvider> auth_;
-    mutable std::vector<tools::Tool> provider_tools_cache_;
-    mutable std::vector<prompts::Prompt> provider_prompts_cache_;
+    // Deques: list_all_tools() / list_all_prompts() hand out pointers into them.
+    mutable std::deque<tools::Tool> provider_tools_cache_;
+    mutable std::deque<prompts::Prompt> provider_prompts_cache_;
     int list_page_size_{0};
     bool dereference_schemas_{true};
     std::optional<Json> experimental_capabilities_;
@@ -597,6 +607,13 @@ class FastMCP
     static std::string strip_resource_prefix(const std::string& uri, const std::string& prefix);
     static bool has_resource_prefix(const std::string& uri, const std::string& prefix);
     static void namespace_resource_links(Json& result, const std::string& prefix);
+
+    // App tools addressed by identity (__<hash>_<name>) and Prefab renderers
+    using ToolInvoker = std::function<Json(const Json&, bool)>;
+    std::optional<ToolInvoker> find_tool_by_hash(const std::string& digest,
+                                                 const std::string& local) const;
+    void collect_prefab_tools(std::vector<std::pair<std::string, Json>>& out) const;
+    std::vector<resources::Resource> synthesize_prefab_resources() const;
 };
 
 } // namespace fastmcpp

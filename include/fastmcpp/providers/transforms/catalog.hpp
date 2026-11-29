@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fastmcpp/apps/config.hpp"
 #include "fastmcpp/providers/transforms/transform.hpp"
 #include "fastmcpp/util/versions.hpp"
 
@@ -89,7 +90,7 @@ class CatalogTransform : public Transform
     /// version survives. When more than one concrete version was present,
     /// the surviving Tool's `meta()` is augmented with
     /// `{"fastmcp": {"versions": [...]}}` listing all available versions in
-    /// descending order.
+    /// descending order. Tools only an app's UI may see are left out.
     std::vector<tools::Tool> get_tool_catalog(const ListToolsNext& call_next) const
     {
         BypassGuard guard(bypass_);
@@ -116,7 +117,8 @@ class CatalogTransform : public Transform
                 meta["fastmcp"] = std::move(fm);
                 entry.item.set_meta(std::move(meta));
             }
-            result.push_back(std::move(entry.item));
+            if (apps::is_model_visible(entry.item))
+                result.push_back(std::move(entry.item));
         }
         return result;
     }

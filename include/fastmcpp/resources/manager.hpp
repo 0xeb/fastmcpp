@@ -71,7 +71,12 @@ class ResourceManager
         if (it != by_uri_.end())
         {
             if (it->second.provider)
-                return it->second.provider(params);
+            {
+                ResourceContent content = it->second.provider(params);
+                if (!content.mime_type)
+                    content.mime_type = it->second.mime_type;
+                return content;
+            }
             return ResourceContent{uri, it->second.mime_type, std::string{}};
         }
         for (const auto& templ : templates_)
@@ -97,7 +102,12 @@ class ResourceManager
         if (it != by_uri_.end())
         {
             if (it->second.provider)
-                return it->second.provider(params);
+            {
+                ResourceContent content = it->second.provider(params);
+                if (!content.mime_type)
+                    content.mime_type = it->second.mime_type;
+                return content;
+            }
             return ResourceContent{uri, it->second.mime_type, std::string{}};
         }
 

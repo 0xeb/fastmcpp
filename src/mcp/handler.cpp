@@ -1,6 +1,8 @@
 #include "fastmcpp/mcp/handler.hpp"
 
+#include "../internal/pystr.hpp"
 #include "fastmcpp/app.hpp"
+#include "fastmcpp/apps/config.hpp"
 #include "fastmcpp/mcp/dual_era.hpp"
 #include "fastmcpp/mcp/input_required.hpp"
 #include "fastmcpp/mcp/subscriptions.hpp"
@@ -138,6 +140,8 @@ static std::optional<fastmcpp::AppConfig> find_resource_app_config(const FastMCP
         if (templ.match(normalized).has_value())
             return templ.app;
     }
+    if (auto renderer = app.synthesize_prefab_resource(uri); renderer && renderer->app)
+        return renderer->app;
     return std::nullopt;
 }
 
@@ -766,6 +770,49 @@ static fastmcpp::Json normalize_output_schema_for_mcp(const fastmcpp::Json& sche
         {"required", fastmcpp::Json::array({"result"})},
         {"x-fastmcp-wrap-result", true},
     };
+}
+
+// A FastMCP tool as tools/list sends it. The title falls back to the
+// annotations' title and then to one derived from the listed name.
+static fastmcpp::Json fastmcp_tool_entry(const client::ToolInfo& tool_info)
+{
+    fastmcpp::Json tool_json = {{"name", tool_info.name}, {"inputSchema", tool_info.inputSchema}};
+    std::optional<std::string> title;
+    if (tool_info.title && !tool_info.title->empty())
+        title = *tool_info.title;
+    else if (tool_info.annotations && tool_info.annotations->is_object())
+        if (auto it = tool_info.annotations->find("title"); it != tool_info.annotations->end() &&
+                                                            it->is_string() &&
+                                                            !it->get<std::string>().empty())
+            title = it->get<std::string>();
+    tool_json["title"] = title ? *title : internal::pystr::default_tool_title(tool_info.name);
+    if (tool_info.description)
+        tool_json["description"] = *tool_info.description;
+    if (tool_info.outputSchema)
+        if (auto out = normalize_output_schema_for_mcp(*tool_info.outputSchema); !out.is_null())
+            tool_json["outputSchema"] = std::move(out);
+    if (tool_info.execution)
+        tool_json["execution"] = *tool_info.execution;
+    if (tool_info.annotations && tool_info.annotations->is_object() &&
+        !tool_info.annotations->empty())
+        tool_json["annotations"] = *tool_info.annotations;
+    if (tool_info.icons && !tool_info.icons->empty())
+    {
+        fastmcpp::Json icons_json = fastmcpp::Json::array();
+        for (const auto& icon : *tool_info.icons)
+        {
+            fastmcpp::Json icon_obj = {{"src", icon.src}};
+            if (icon.mime_type)
+                icon_obj["mimeType"] = *icon.mime_type;
+            if (icon.sizes)
+                icon_obj["sizes"] = *icon.sizes;
+            icons_json.push_back(icon_obj);
+        }
+        tool_json["icons"] = icons_json;
+    }
+    attach_meta_ui(tool_json, tool_info.app, tool_info._meta);
+    attach_fastmcp_meta(tool_json, tool_info.version, meta_tags(tool_info._meta));
+    return tool_json;
 }
 
 static fastmcpp::Json make_tool_entry(
@@ -1405,6 +1452,8 @@ fastmcpp::Json build_fastmcp_tool_result(const fastmcpp::Json& result,
         if (payload.contains("structuredContent") && !payload["structuredContent"].is_object())
             payload["structuredContent"] =
                 fastmcpp::Json{{"result", std::move(payload["structuredContent"])}};
+        if (!payload.contains("isError"))
+            payload["isError"] = false;
         // Merge wrap_result into existing _meta
         if (wrap_result)
         {
@@ -1427,7 +1476,7 @@ fastmcpp::Json build_fastmcp_tool_result(const fastmcpp::Json& result,
         content =
             fastmcpp::Json::array({fastmcpp::Json{{"type", "text"}, {"text", result.dump()}}});
 
-    fastmcpp::Json payload = fastmcpp::Json{{"content", content}};
+    fastmcpp::Json payload = fastmcpp::Json{{"content", content}, {"isError", false}};
     if (include_structured_content)
     {
         if (result.is_object())
@@ -2497,6 +2546,34 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
 /// registered `core` is called directly.
 static std::function<fastmcpp::Json(const fastmcpp::Json&)>
 with_middleware(const FastMCP& app, std::function<fastmcpp::Json(const fastmcpp::Json&)> core,
+                SessionAccessor session_accessor);
+
+// Re-address the Prefab payload a tools/call answers with to the names this
+// server lists its tools under, however the payload was produced.
+static std::function<fastmcpp::Json(const fastmcpp::Json&)>
+with_prefab_rebinding(const FastMCP& app,
+                      std::function<fastmcpp::Json(const fastmcpp::Json&)> inner)
+{
+    return [&app, inner = std::move(inner)](const fastmcpp::Json& message) -> fastmcpp::Json
+    {
+        fastmcpp::Json response = inner(message);
+        auto method = message.is_object() ? message.find("method") : message.end();
+        if (!message.is_object() || method == message.end() || *method != "tools/call" ||
+            !response.is_object())
+            return response;
+        auto result = response.find("result");
+        if (result == response.end() || !result->is_object())
+            return response;
+        auto payload = result->find("structuredContent");
+        if (payload == result->end() || !apps::payload_has_identities(*payload))
+            return response;
+        apps::rebind_payload_tool_names(*result, app.list_all_tools_info(true));
+        return response;
+    };
+}
+
+static std::function<fastmcpp::Json(const fastmcpp::Json&)>
+with_middleware(const FastMCP& app, std::function<fastmcpp::Json(const fastmcpp::Json&)> core,
                 SessionAccessor session_accessor)
 {
     return [&app, core = std::move(core), session_accessor = std::move(session_accessor)](
@@ -2671,37 +2748,7 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
             {
                 fastmcpp::Json tools_array = fastmcpp::Json::array();
                 for (const auto& tool_info : app.list_all_tools_info())
-                {
-                    fastmcpp::Json tool_json = {{"name", tool_info.name},
-                                                {"inputSchema", tool_info.inputSchema}};
-                    if (tool_info.title)
-                        tool_json["title"] = *tool_info.title;
-                    if (tool_info.description)
-                        tool_json["description"] = *tool_info.description;
-                    if (tool_info.outputSchema)
-                        if (auto out = normalize_output_schema_for_mcp(*tool_info.outputSchema);
-                            !out.is_null())
-                            tool_json["outputSchema"] = std::move(out);
-                    if (tool_info.execution)
-                        tool_json["execution"] = *tool_info.execution;
-                    if (tool_info.icons && !tool_info.icons->empty())
-                    {
-                        fastmcpp::Json icons_json = fastmcpp::Json::array();
-                        for (const auto& icon : *tool_info.icons)
-                        {
-                            fastmcpp::Json icon_obj = {{"src", icon.src}};
-                            if (icon.mime_type)
-                                icon_obj["mimeType"] = *icon.mime_type;
-                            if (icon.sizes)
-                                icon_obj["sizes"] = *icon.sizes;
-                            icons_json.push_back(icon_obj);
-                        }
-                        tool_json["icons"] = icons_json;
-                    }
-                    attach_meta_ui(tool_json, tool_info.app, tool_info._meta);
-                    attach_fastmcp_meta(tool_json, tool_info.version, meta_tags(tool_info._meta));
-                    tools_array.push_back(tool_json);
-                }
+                    tools_array.push_back(fastmcp_tool_entry(tool_info));
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
                                       {"id", id},
                                       {"result", apply_pagination(tools_array, "tools", params,
@@ -2735,16 +2782,14 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
 
                     bool has_output_schema = false;
                     bool wrap_result = false;
-                    for (const auto& tool_info : app.list_all_tools_info())
+                    const auto listing = app.list_all_tools_info();
+                    if (const auto* tool_info = apps::find_listed_tool(listing, name))
                     {
-                        if (tool_info.name != name)
-                            continue;
                         has_output_schema =
-                            tool_info.outputSchema &&
-                            !normalize_output_schema_for_mcp(*tool_info.outputSchema).is_null();
+                            tool_info->outputSchema &&
+                            !normalize_output_schema_for_mcp(*tool_info->outputSchema).is_null();
                         if (has_output_schema)
-                            wrap_result = schema_has_wrap_result(*tool_info.outputSchema);
-                        break;
+                            wrap_result = schema_has_wrap_result(*tool_info->outputSchema);
                     }
 
                     // SEP-1686 task metadata is the handshake era's task mechanism; the
@@ -3405,7 +3450,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
         }
     };
 
-    return with_middleware(app, std::move(core), std::move(session_accessor));
+    return with_prefab_rebinding(
+        app, with_middleware(app, std::move(core), std::move(session_accessor)));
 }
 
 // ProxyApp handler - supports proxying to backend server
@@ -3970,37 +4016,7 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
             {
                 fastmcpp::Json tools_array = fastmcpp::Json::array();
                 for (const auto& tool_info : app.list_all_tools_info())
-                {
-                    fastmcpp::Json tool_json = {{"name", tool_info.name},
-                                                {"inputSchema", tool_info.inputSchema}};
-                    if (tool_info.title)
-                        tool_json["title"] = *tool_info.title;
-                    if (tool_info.description)
-                        tool_json["description"] = *tool_info.description;
-                    if (tool_info.outputSchema)
-                        if (auto out = normalize_output_schema_for_mcp(*tool_info.outputSchema);
-                            !out.is_null())
-                            tool_json["outputSchema"] = std::move(out);
-                    if (tool_info.execution)
-                        tool_json["execution"] = *tool_info.execution;
-                    if (tool_info.icons && !tool_info.icons->empty())
-                    {
-                        fastmcpp::Json icons_json = fastmcpp::Json::array();
-                        for (const auto& icon : *tool_info.icons)
-                        {
-                            fastmcpp::Json icon_obj = {{"src", icon.src}};
-                            if (icon.mime_type)
-                                icon_obj["mimeType"] = *icon.mime_type;
-                            if (icon.sizes)
-                                icon_obj["sizes"] = *icon.sizes;
-                            icons_json.push_back(icon_obj);
-                        }
-                        tool_json["icons"] = icons_json;
-                    }
-                    attach_meta_ui(tool_json, tool_info.app, tool_info._meta);
-                    attach_fastmcp_meta(tool_json, tool_info.version, meta_tags(tool_info._meta));
-                    tools_array.push_back(tool_json);
-                }
+                    tools_array.push_back(fastmcp_tool_entry(tool_info));
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
                                       {"id", id},
                                       {"result", apply_pagination(tools_array, "tools", params,
@@ -4020,16 +4036,14 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
 
                 bool has_output_schema = false;
                 bool wrap_result = false;
-                for (const auto& tool_info : app.list_all_tools_info())
+                const auto listing = app.list_all_tools_info();
+                if (const auto* tool_info = apps::find_listed_tool(listing, name))
                 {
-                    if (tool_info.name != name)
-                        continue;
                     has_output_schema =
-                        tool_info.outputSchema &&
-                        !normalize_output_schema_for_mcp(*tool_info.outputSchema).is_null();
+                        tool_info->outputSchema &&
+                        !normalize_output_schema_for_mcp(*tool_info->outputSchema).is_null();
                     if (has_output_schema)
-                        wrap_result = schema_has_wrap_result(*tool_info.outputSchema);
-                    break;
+                        wrap_result = schema_has_wrap_result(*tool_info->outputSchema);
                 }
 
                 // Inject _meta with session_id and sampling callback into args
@@ -4365,7 +4379,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                                  e.what());
         }
     };
-    return with_middleware(app, std::move(core), std::move(session_accessor));
+    return with_prefab_rebinding(
+        app, with_middleware(app, std::move(core), std::move(session_accessor)));
 }
 
 std::function<fastmcpp::Json(const fastmcpp::Json&)>

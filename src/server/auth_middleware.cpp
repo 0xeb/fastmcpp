@@ -1,6 +1,7 @@
 #include "fastmcpp/server/auth_middleware.hpp"
 
 #include "fastmcpp/app.hpp"
+#include "fastmcpp/apps/config.hpp"
 #include "fastmcpp/exceptions.hpp"
 
 #include <algorithm>
@@ -50,14 +51,14 @@ Json params_of(const MiddlewareContext& ctx)
 
 std::optional<AuthComponent> find_tool(const FastMCP& app, const std::string& name)
 {
-    for (const auto& info : app.list_all_tools_info())
-        if (info.name == name)
-        {
-            Json entry = Json::object();
-            if (info._meta)
-                entry["_meta"] = *info._meta;
-            return AuthComponent{"tool", name, json_tags(entry)};
-        }
+    const auto listing = app.list_all_tools_info();
+    if (const auto* info = apps::find_listed_tool(listing, name))
+    {
+        Json entry = Json::object();
+        if (info->_meta)
+            entry["_meta"] = *info->_meta;
+        return AuthComponent{"tool", info->name, json_tags(entry)};
+    }
     return std::nullopt;
 }
 

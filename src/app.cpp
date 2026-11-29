@@ -1,5 +1,6 @@
 #include "fastmcpp/app.hpp"
 
+#include "fastmcpp/apps/config.hpp"
 #include "fastmcpp/client/client.hpp"
 #include "fastmcpp/client/types.hpp"
 #include "fastmcpp/exceptions.hpp"
@@ -407,14 +408,46 @@ Json invoke_child_tool(const FastMCP& child, const std::string& name, const Json
         {
             const std::string tool = p.value("name", "");
             Json schema;
-            for (const auto& info : child.list_all_tools_info())
-                if (info.name == tool && info.outputSchema)
-                    schema = *info.outputSchema;
+            const auto listing = child.list_all_tools_info();
+            if (const auto* info = apps::find_listed_tool(listing, tool))
+                if (info->outputSchema)
+                    schema = *info->outputSchema;
             const bool wrap = mcp::output_schema_wraps_result(schema);
             return mcp::tool_call_result(
                 child.invoke_tool(tool, p.value("arguments", Json::object()), enforce_timeout),
                 !schema.is_null(), wrap);
         });
+}
+
+// A proxied tool's result as a local tool returns it: its text parsed as JSON
+// when it is JSON. An error result becomes an Error with its text.
+Json invoke_proxy_tool(const ProxyApp& proxy, const std::string& name, const Json& args,
+                       bool enforce_timeout)
+{
+    auto result = proxy.invoke_tool(name, args, enforce_timeout);
+    if (!result.isError && !result.content.empty())
+    {
+        if (auto* text = std::get_if<client::TextContent>(&result.content[0]))
+        {
+            try
+            {
+                return Json::parse(text->text);
+            }
+            catch (...)
+            {
+                return text->text;
+            }
+        }
+    }
+    else if (result.isError)
+    {
+        std::string error_msg = "tool error";
+        if (!result.content.empty())
+            if (auto* text = std::get_if<client::TextContent>(&result.content[0]))
+                error_msg = text->text;
+        throw Error(error_msg);
+    }
+    return Json::object();
 }
 
 resources::ResourceContent read_child_resource(const FastMCP& child, const std::string& uri,
@@ -990,8 +1023,15 @@ std::vector<std::pair<std::string, const tools::Tool*>> FastMCP::list_all_tools(
 
 std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
 {
+    return list_all_tools_info(false);
+}
+
+std::vector<client::ToolInfo> FastMCP::list_all_tools_info(bool include_shadowed) const
+{
     std::vector<client::ToolInfo> result;
     std::unordered_set<std::string> seen;
+    auto first_listing = [&](const std::string& name)
+    { return seen.insert(name).second || include_shadowed; };
     auto maybe_dereference_schema = [this](const Json& schema) -> Json
     {
         if (!dereference_schemas_)
@@ -1009,7 +1049,7 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
 
     auto append_tool_info = [&](const tools::Tool& tool, const std::string& name)
     {
-        if (!tool_allowed(tool, name) || !seen.insert(name).second)
+        if (!tool_allowed(tool, name) || !first_listing(name))
             return;
         client::ToolInfo info;
         info.name = name;
@@ -1030,6 +1070,7 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
             info.execution = execution;
         }
         info.icons = tool.icons();
+        info.annotations = tool.annotations();
         if (tool.meta() && tool.meta()->is_object())
             info._meta = *tool.meta();
         if (!tool.tags().empty())
@@ -1047,6 +1088,7 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
                 info._meta = Json::object();
             (*info._meta)["ui"] = *tool.app();
         }
+        apps::rewrite_tool_meta_for_wire(info);
         normalize_tool_info_schemas(info);
         result.push_back(info);
     };
@@ -1067,13 +1109,13 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
     for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
     {
         const auto& mounted = *it;
-        auto child_tools = mounted.app->list_all_tools_info();
+        auto child_tools = mounted.app->list_all_tools_info(include_shadowed);
 
         for (auto& tool_info : child_tools)
         {
             tool_info.name = exposed_tool_name(tool_info.name, mounted.prefix, mounted.tool_names);
             normalize_tool_info_schemas(tool_info);
-            if (seen.insert(tool_info.name).second)
+            if (first_listing(tool_info.name))
                 result.push_back(tool_info);
         }
     }
@@ -1089,7 +1131,7 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
             tool_info.name =
                 exposed_tool_name(tool_info.name, proxy_mount.prefix, proxy_mount.tool_names);
             normalize_tool_info_schemas(tool_info);
-            if (seen.insert(tool_info.name).second)
+            if (first_listing(tool_info.name))
                 result.push_back(tool_info);
         }
     }
@@ -1159,6 +1201,10 @@ std::vector<resources::Resource> FastMCP::list_all_resources() const
             add_resource(res);
         }
     }
+
+    for (auto& res : synthesize_prefab_resources())
+        if (seen.insert(res.uri).second)
+            result.push_back(std::move(res));
 
     return result;
 }
@@ -1384,34 +1430,7 @@ Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforc
 
         try
         {
-            auto result = proxy_mount.proxy->invoke_tool(try_name, args, enforce_timeout);
-            if (!result.isError && !result.content.empty())
-            {
-                // Extract result from CallToolResult
-                // Try to parse the text content back to JSON
-                if (auto* text = std::get_if<client::TextContent>(&result.content[0]))
-                {
-                    try
-                    {
-                        return Json::parse(text->text);
-                    }
-                    catch (...)
-                    {
-                        return text->text;
-                    }
-                }
-            }
-            else if (result.isError)
-            {
-                std::string error_msg = "tool error";
-                if (!result.content.empty())
-                {
-                    if (auto* text = std::get_if<client::TextContent>(&result.content[0]))
-                        error_msg = text->text;
-                }
-                throw Error(error_msg);
-            }
-            return Json::object();
+            return invoke_proxy_tool(*proxy_mount.proxy, try_name, args, enforce_timeout);
         }
         catch (const NotFoundError&)
         {
@@ -1428,11 +1447,155 @@ Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforc
         }
     }
 
+    if (auto hashed = apps::parse_hashed_backend_name(name))
+        if (auto invoker = find_tool_by_hash(hashed->first, hashed->second))
+            return (*invoker)(args, enforce_timeout);
+
     throw NotFoundError("tool not found: " + name);
+}
+
+std::optional<FastMCP::ToolInvoker> FastMCP::find_tool_by_hash(const std::string& digest,
+                                                               const std::string& local) const
+{
+    // Each source answers at most one tool. The identity names no mount point,
+    // so one app composed twice is two sources claiming it: ambiguous.
+    std::vector<ToolInvoker> matches;
+    auto ambiguous = [&](std::size_t count)
+    {
+        return Error("Ambiguous app tool '" + local + "': " + std::to_string(count) +
+                     " components share the identity '" + digest +
+                     "'. The same app is composed more than once, so this call cannot be "
+                     "routed to a single tool.");
+    };
+    auto pick = [&](const std::vector<tools::Tool>& candidates)
+    {
+        std::optional<tools::Tool> best;
+        std::set<std::string> names;
+        for (const auto& tool : candidates)
+        {
+            if (!tool_allowed(tool, tool.name()) ||
+                !apps::is_app_tool_with_identity(apps::effective_meta(tool), digest))
+                continue;
+            names.insert(tool.name());
+            if (!best || tool.version() > best->version())
+                best = tool;
+        }
+        if (names.size() > 1)
+            throw ambiguous(names.size());
+        if (best)
+            matches.push_back([tool = std::move(*best)](const Json& args, bool enforce_timeout)
+                              { return tool.invoke(args, enforce_timeout); });
+    };
+
+    std::vector<tools::Tool> local_tools;
+    for (const auto& tool_name : tools_.list_names())
+        local_tools.push_back(tools_.get(tool_name));
+    pick(local_tools);
+    for (const auto& provider : providers_)
+        pick(provider->list_tools_transformed());
+
+    const std::string hashed = "__" + digest + "_" + local;
+    for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
+    {
+        const FastMCP* child = it->app;
+        if (!child->find_tool_by_hash(digest, local))
+            continue;
+        const std::string prefix = it->prefix;
+        matches.push_back(
+            [child, prefix, hashed](const Json& args, bool enforce_timeout)
+            {
+                Json result = invoke_child_tool(*child, hashed, args, enforce_timeout);
+                if (!prefix.empty())
+                    namespace_resource_links(result, prefix);
+                return result;
+            });
+    }
+
+    for (auto it = proxy_mounted_.rbegin(); it != proxy_mounted_.rend(); ++it)
+    {
+        std::set<std::string> names;
+        for (const auto& info : it->proxy->list_all_tools())
+            if (apps::is_app_tool_with_identity(apps::effective_meta(info), digest))
+                names.insert(info.name);
+        if (names.size() > 1)
+            throw ambiguous(names.size());
+        if (names.empty())
+            continue;
+        const ProxyApp* proxy = it->proxy.get();
+        const std::string remote = *names.begin();
+        matches.push_back([proxy, remote](const Json& args, bool enforce_timeout)
+                          { return invoke_proxy_tool(*proxy, remote, args, enforce_timeout); });
+    }
+
+    if (matches.size() > 1)
+        throw ambiguous(matches.size());
+    if (matches.empty())
+        return std::nullopt;
+    return matches.front();
+}
+
+void FastMCP::collect_prefab_tools(std::vector<std::pair<std::string, Json>>& out) const
+{
+    auto consider = [&](const tools::Tool& tool, const std::string& name)
+    {
+        if (!tool_allowed(tool, name))
+            return;
+        Json meta = apps::effective_meta(tool);
+        if (apps::is_prefab_tool(meta))
+            out.emplace_back(name, std::move(meta));
+    };
+    for (const auto& name : tools_.list_names())
+        consider(tools_.get(name), name);
+    for (const auto& provider : providers_)
+        for (const auto& tool : provider->list_tools_transformed())
+            consider(tool, tool.name());
+    for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
+    {
+        std::vector<std::pair<std::string, Json>> child;
+        it->app->collect_prefab_tools(child);
+        for (auto& [name, meta] : child)
+            out.emplace_back(exposed_tool_name(name, it->prefix, it->tool_names), std::move(meta));
+    }
+}
+
+std::vector<resources::Resource> FastMCP::synthesize_prefab_resources() const
+{
+    std::vector<std::pair<std::string, Json>> prefab_tools;
+    collect_prefab_tools(prefab_tools);
+    std::vector<resources::Resource> out;
+    std::unordered_set<std::string> seen;
+    for (const auto& [name, meta] : prefab_tools)
+    {
+        auto renderer = apps::build_renderer_resource(meta);
+        if (seen.insert(renderer.uri).second)
+            out.push_back(apps::renderer_resource(renderer, renderer.uri));
+    }
+    return out;
+}
+
+std::optional<resources::Resource> FastMCP::synthesize_prefab_resource(const std::string& uri) const
+{
+    auto digest = apps::parse_hashed_resource_uri(uri);
+    if (!digest && uri.rfind("ui://prefab/renderer/", 0) != 0)
+        return std::nullopt;
+    std::vector<std::pair<std::string, Json>> prefab_tools;
+    collect_prefab_tools(prefab_tools);
+    for (const auto& [name, meta] : prefab_tools)
+    {
+        auto renderer = apps::build_renderer_resource(meta);
+        if (digest && apps::prefab_tool_hash(meta, name) == *digest)
+            return apps::renderer_resource(renderer, uri);
+        if (renderer.uri == uri)
+            return apps::renderer_resource(renderer, uri);
+    }
+    return std::nullopt;
 }
 
 resources::ResourceContent FastMCP::read_resource(const std::string& uri, const Json& params) const
 {
+    if (auto renderer = synthesize_prefab_resource(uri))
+        return renderer->provider(params);
+
     // Try local resources first. A concrete resource the caller may not read
     // is hidden: not found, and no template serves its URI instead.
     if (resources_.has(uri) && !resource_allowed(resources_.get(uri)))
@@ -1459,7 +1622,12 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
             if (!resource_allowed(*res))
                 throw HiddenResourceError("Unknown resource: " + uri);
             if (res->provider)
-                return res->provider(params);
+            {
+                auto content = res->provider(params);
+                if (!content.mime_type)
+                    content.mime_type = res->mime_type;
+                return content;
+            }
             return resources::ResourceContent{uri, res->mime_type, std::string{}};
         }
         if (provider->has_resource_ignoring_visibility(uri))

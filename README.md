@@ -14,7 +14,7 @@
 fastmcpp is a C++ port of [fastmcp](https://github.com/PrefectHQ/fastmcp): MCP servers and clients
 with tools, resources, prompts, providers and middleware, over STDIO, HTTP/SSE and Streamable HTTP.
 
-**Version:** 4.2.6.7. The first three numbers are the fastmcp release it matches; the fourth is a
+**Version:** 4.2.6.8. The first three numbers are the fastmcp release it matches; the fourth is a
 fastmcpp-only fix on top.
 
 ## Features
@@ -43,6 +43,8 @@ fastmcpp-only fix on top.
 - Ready-made providers: GitHub, Google, Microsoft Entra ID (with B2C and On-Behalf-Of), Auth0,
   AWS Cognito, Discord, Hugging Face, Clerk, WorkOS / AuthKit, Keycloak, Supabase, Scalekit,
   PropelAuth, Descope and OCI.
+- Apps (MCP Apps, `io.modelcontextprotocol/ui`): `FastMCPApp` providers, a Prefab UI builder,
+  the built-in Approval, Choice, FormInput and FileUpload apps, and Prefab renderer resources.
 - `fastmcpp` command-line tool: discover, list and call servers; install server configs; create
   and validate CIMD documents (`fastmcpp auth cimd`).
 - Windows, Linux, macOS.
