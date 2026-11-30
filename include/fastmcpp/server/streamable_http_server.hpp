@@ -1,7 +1,9 @@
 #pragma once
+#include "fastmcpp/custom_route.hpp"
 #include "fastmcpp/mcp/request_state.hpp"
 #include "fastmcpp/server/auth.hpp"
 #include "fastmcpp/server/auth_context.hpp"
+#include "fastmcpp/server/event_store.hpp"
 #include "fastmcpp/server/host_origin_guard.hpp"
 #include "fastmcpp/server/session.hpp"
 #include "fastmcpp/types.hpp"
@@ -14,6 +16,7 @@
 #include <httplib.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -137,6 +140,29 @@ class StreamableHttpServerWrapper
     /// stop() does this first.
     void close_listen_streams(std::chrono::milliseconds wait = std::chrono::seconds(2));
 
+    /// Make response streams resumable: each request's SSE stream starts with
+    /// a priming event and carries event ids, messages are kept in @p store
+    /// (scoped to the session), and a client that reconnects with `GET` and
+    /// `Last-Event-ID` gets what followed. @p retry_interval_ms is the
+    /// reconnection delay suggested in priming events. Context::close_sse_stream()
+    /// works only with a store set. Clients before protocol 2025-11-25 get event
+    /// ids but no priming event. Call before start().
+    void set_event_store(std::shared_ptr<EventStoreBase> store,
+                         std::optional<int> retry_interval_ms = std::nullopt)
+    {
+        event_store_ = std::move(store);
+        retry_interval_ms_ = retry_interval_ms;
+    }
+    const std::shared_ptr<EventStoreBase>& event_store() const
+    {
+        return event_store_;
+    }
+
+    /// Serve @p routes (e.g. `app.all_custom_routes()`) next to the MCP
+    /// endpoint. A route whose path contains a regex group matches by regex.
+    /// The routes handle their own authentication. Call before start().
+    void set_custom_routes(std::vector<fastmcpp::CustomRoute> routes);
+
     bool start();
 
     /**
@@ -217,6 +243,14 @@ class StreamableHttpServerWrapper
     /// Answer a `subscriptions/listen` request with its SSE stream.
     void serve_listen_stream(std::shared_ptr<ServerStream> stream, const httplib::Request& req,
                              httplib::Response& res);
+    struct ResumableStream;
+    /// Answer a handshake-era request over a resumable stream.
+    void serve_resumable_post(const httplib::Request& req, httplib::Response& res,
+                              const Json& message, const std::string& session_id,
+                              const std::optional<std::string>& negotiated);
+    /// Answer `GET` with `Last-Event-ID`: replay, then follow a live stream.
+    void serve_resumption(const httplib::Request& req, httplib::Response& res);
+    struct ResumableRegistry;
     /// Listen streams this server serves at once before refusing more.
     size_t max_listen_streams() const;
     std::string generate_session_id();
@@ -251,6 +285,11 @@ class StreamableHttpServerWrapper
     /// The principal that created each session (nullopt = unauthenticated).
     std::unordered_map<std::string, std::optional<std::string>> session_owners_;
     mutable std::mutex sessions_mutex_;
+
+    std::vector<fastmcpp::CustomRoute> custom_routes_;
+    std::shared_ptr<EventStoreBase> event_store_;
+    std::optional<int> retry_interval_ms_;
+    std::shared_ptr<ResumableRegistry> resumable_;
 
     size_t worker_threads_{64};
     std::chrono::milliseconds listen_ping_interval_{15000};

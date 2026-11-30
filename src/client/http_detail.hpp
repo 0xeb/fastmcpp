@@ -57,4 +57,14 @@ std::string find_header(const std::multimap<std::string, std::string>& headers,
 /// JSON framing for non-streaming methods fails against them.
 std::vector<fastmcpp::Json> parse_sse_messages(const std::string& body);
 
+/// The messages of an SSE body plus the resumption state it left: the last
+/// event id seen and the last `retry:` (-1 when none).
+struct SseBody
+{
+    std::vector<fastmcpp::Json> messages;
+    std::string last_event_id;
+    int retry_ms{-1};
+};
+SseBody parse_sse_body(const std::string& body);
+
 } // namespace fastmcpp::client::detail

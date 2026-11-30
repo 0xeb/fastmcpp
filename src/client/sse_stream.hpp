@@ -28,6 +28,13 @@ struct SseEvent
     /// lines reassemble -- which servers do, and which the POST-streaming test
     /// depends on.
     std::string data;
+
+    /// `id:` field, when the block carried one.
+    std::string id;
+    bool has_id{false};
+
+    /// `retry:` field in milliseconds, when the block carried a valid one.
+    int retry{-1};
 };
 
 /// Incremental SSE block framer.
@@ -48,11 +55,18 @@ class SseEventStream
     /// holds no `data:`.
     void flush(const Sink& sink);
 
+    /// Also emit events that carry an `id:` but no data (resumption priming).
+    void set_emit_id_only(bool enabled)
+    {
+        emit_id_only_ = enabled;
+    }
+
   private:
     /// Split whatever is buffered into complete events, leaving the remainder.
     void drain(const Sink& sink);
 
     std::string buffer_;
+    bool emit_id_only_{false};
 };
 
 } // namespace fastmcpp::client::detail

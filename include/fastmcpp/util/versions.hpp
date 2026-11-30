@@ -108,6 +108,30 @@ inline int compare(const std::optional<std::string>& a, const std::optional<std:
     return 0;
 }
 
+/// Versions to match: exactly `eq` when set (gte/lt are then ignored), else
+/// the range [gte, lt).
+struct VersionSpec
+{
+    std::optional<std::string> gte;
+    std::optional<std::string> lt;
+    std::optional<std::string> eq;
+
+    /// Whether @p version satisfies the spec. An unversioned component matches
+    /// only when @p match_none is set.
+    bool matches(const std::optional<std::string>& version, bool match_none = true) const
+    {
+        if (!version)
+            return match_none;
+        if (eq)
+            return compare(version, eq) == 0;
+        if (gte && compare(version, gte) < 0)
+            return false;
+        if (lt && compare(version, lt) >= 0)
+            return false;
+        return true;
+    }
+};
+
 /// Deduplicated entry: the winning component plus the sorted list of
 /// available versions that mapped to its key (descending).
 template <typename T>

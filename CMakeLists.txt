@@ -4,7 +4,7 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
 endif()
 # major.minor.patch = upstream fastmcp parity level; optional 4th = local revision.
-project(fastmcpp VERSION 4.2.6.10 LANGUAGES CXX)
+project(fastmcpp VERSION 4.2.6.11 LANGUAGES CXX)
 
 # Empty for a 3-component version, which would expand to FASTMCPP_VERSION_TWEAK=.
 if(NOT DEFINED PROJECT_VERSION_TWEAK OR PROJECT_VERSION_TWEAK STREQUAL "")
@@ -19,7 +19,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(FASTMCPP_BUILD_EXAMPLES "Build examples" ON)
 option(FASTMCPP_ENABLE_POST_STREAMING "Enable POST streaming via libcurl (optional)" OFF)
 option(FASTMCPP_FETCH_CURL "Fetch and build libcurl statically for POST streaming" ON)
-option(FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS "Enable built-in OpenAI/Anthropic sampling handlers (requires libcurl)" OFF)
+option(FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS "Enable built-in OpenAI/Anthropic/Gemini sampling handlers (requires libcurl)" OFF)
 option(FASTMCPP_ENABLE_OPENSSL "Enable HTTPS/SSL support via OpenSSL (for cpp-httplib)" OFF)
 
 # TLS via Schannel, no extra dependency. Reaches https:// without OpenSSL.
@@ -99,7 +99,12 @@ add_library(fastmcpp_core STATIC
     src/server/response_limiting_middleware.cpp
     src/server/observability_middleware.cpp
     src/server/request_notifications.cpp
+    src/server/request_scope.cpp
+    src/server/event_store.cpp
+    src/mcp_config.cpp
+    src/util/inspect.cpp
     src/contrib/bulk_tool_caller.cpp
+    src/contrib/component_manager.cpp
     src/server/ping_middleware.cpp
     src/server/sampling.cpp
     src/server/http_server.cpp

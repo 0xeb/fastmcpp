@@ -377,6 +377,83 @@ class FastMCP
     }
 
     // =========================================================================
+    // Visibility
+    // =========================================================================
+
+    /// Enable the components @p filter matches, for every client. Later
+    /// enable/disable calls override earlier ones. With @p only, everything
+    /// else is disabled first (allowlist).
+    FastMCP& enable(const providers::transforms::ComponentFilter& filter, bool only = false);
+    /// Disable the components @p filter matches, for every client.
+    FastMCP& disable(const providers::transforms::ComponentFilter& filter);
+    /// The server-wide visibility rules, in order.
+    std::vector<providers::transforms::VisibilityRule> visibility_rules() const;
+
+    /// Add a rule for the client of the request being served only. Rules are
+    /// kept in the session state store under the client's session scope, and
+    /// override the server-wide ones. Sends the list_changed notifications for
+    /// the affected component kinds to that client.
+    /// @throws std::runtime_error when nothing identifies the client (an
+    ///         unauthenticated 2026-07-28 HTTP request) or no request is being
+    ///         served.
+    void enable_components(const providers::transforms::ComponentFilter& filter) const;
+    void disable_components(const providers::transforms::ComponentFilter& filter) const;
+    /// Clear the current client's rules.
+    void reset_visibility() const;
+    /// The current client's rules (empty when none or no client scope).
+    std::vector<providers::transforms::VisibilityRule> session_visibility_rules() const;
+
+    /// Whether the server-wide and current client's rules leave @p component
+    /// enabled.
+    bool component_enabled(const providers::transforms::ComponentRef& component) const;
+
+    // =========================================================================
+    // Lifespan
+    // =========================================================================
+
+    /// Startup and teardown around serving. The startup returns a JSON object
+    /// (tools read it as Context::lifespan_context()); the teardown runs in
+    /// reverse order. Compose several with `lifespan_a | lifespan_b`.
+    struct Lifespan
+    {
+        std::function<Json(FastMCP&)> startup;
+        std::function<void(FastMCP&, const Json&)> teardown;
+
+        /// Run @p other after this one; their objects shallow-merge (right wins)
+        /// and teardowns run right first.
+        Lifespan operator|(Lifespan other) const;
+    };
+
+    void set_lifespan(Lifespan lifespan);
+    /// Run the lifespan's startup. A second call while running does nothing.
+    void start_lifespan();
+    /// Run the teardown (if started). Mounted children are started and stopped
+    /// with their parent.
+    void stop_lifespan();
+    bool lifespan_running() const;
+    /// The startup's object, or an empty object when not running.
+    Json lifespan_result() const;
+
+    /// start_lifespan() for the guard's lifetime.
+    class LifespanGuard
+    {
+      public:
+        explicit LifespanGuard(FastMCP& app) : app_(app)
+        {
+            app_.start_lifespan();
+        }
+        ~LifespanGuard()
+        {
+            app_.stop_lifespan();
+        }
+        LifespanGuard(const LifespanGuard&) = delete;
+        LifespanGuard& operator=(const LifespanGuard&) = delete;
+
+      private:
+        FastMCP& app_;
+    };
+
+    // =========================================================================
     // Middleware pipeline
     // =========================================================================
 
@@ -631,6 +708,25 @@ class FastMCP
         std::shared_ptr<server::SessionStateStore> store;
     };
     std::shared_ptr<SessionStoreSlot> session_store_ = std::make_shared<SessionStoreSlot>();
+    std::shared_ptr<providers::transforms::Visibility> visibility_ =
+        std::make_shared<providers::transforms::Visibility>();
+    struct LifespanState
+    {
+        mutable std::mutex mutex;
+        std::optional<Lifespan> lifespan;
+        bool running{false};
+        Json result = Json::object();
+    };
+    std::shared_ptr<LifespanState> lifespan_ = std::make_shared<LifespanState>();
+
+    void save_session_rules(
+        std::vector<providers::transforms::VisibilityRule> rules,
+        const std::optional<std::set<providers::transforms::ComponentKind>>& kinds) const;
+    bool has_visibility_rules() const;
+    bool tool_enabled(const std::string& name) const;
+    bool resource_enabled(const std::string& uri) const;
+    std::vector<std::pair<std::string, const prompts::Prompt*>>
+    list_prompts_ignoring_visibility() const;
 
     void install_extension(std::shared_ptr<server::ServerExtension> extension);
     void register_bundled_extensions(

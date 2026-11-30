@@ -10,6 +10,8 @@
 #include "fastmcpp/resources/template.hpp"
 #include "fastmcpp/server/extension.hpp"
 #include "fastmcpp/server/middleware_pipeline.hpp"
+#include "fastmcpp/server/request_notifications.hpp"
+#include "fastmcpp/server/request_scope.hpp"
 #ifdef FASTMCPP_HAS_SERVER_AUTH
 #include "fastmcpp/server/oauth_proxy.hpp"
 #endif
@@ -101,6 +103,45 @@ std::unique_ptr<FastMCP> FastMCP::from_openapi(Json openapi_spec,
 
 namespace
 {
+using providers::transforms::ComponentKind;
+using providers::transforms::ComponentRef;
+
+std::vector<std::string> meta_tags_of(const std::optional<Json>& meta)
+{
+    std::vector<std::string> tags;
+    if (meta && meta->is_object() && meta->contains("fastmcp") && (*meta)["fastmcp"].is_object())
+    {
+        const auto& fastmcp = (*meta)["fastmcp"];
+        if (fastmcp.contains("tags") && fastmcp["tags"].is_array())
+            for (const auto& tag : fastmcp["tags"])
+                if (tag.is_string())
+                    tags.push_back(tag.get<std::string>());
+    }
+    return tags;
+}
+
+ComponentRef tool_ref(const client::ToolInfo& info)
+{
+    return {ComponentKind::Tool, info.name, {}, info.version, meta_tags_of(info._meta)};
+}
+
+/// Set while a lookup lists components as if no visibility rule applied.
+thread_local int t_ignore_visibility = 0;
+
+struct IgnoreVisibility
+{
+    IgnoreVisibility()
+    {
+        ++t_ignore_visibility;
+    }
+    ~IgnoreVisibility()
+    {
+        --t_ignore_visibility;
+    }
+    IgnoreVisibility(const IgnoreVisibility&) = delete;
+    IgnoreVisibility& operator=(const IgnoreVisibility&) = delete;
+};
+
 /// A concrete resource exists at the URI but is hidden. Callers see a NotFoundError; mounting
 /// parents re-throw it instead of falling through to another source for the same URI.
 struct HiddenResourceError : NotFoundError
@@ -840,16 +881,22 @@ std::optional<tools::Tool> FastMCP::transformed_tool(const std::string& name) co
 
 std::vector<client::ToolInfo> FastMCP::list_all_tools_info(bool include_shadowed) const
 {
-    if (transforms_.empty())
-        return list_aggregated_tools_info(include_shadowed);
     std::vector<client::ToolInfo> out;
-    for (const auto& tool : tools_through(transforms_.size()))
-        out.push_back(info_from_tool(tool));
+    if (transforms_.empty())
+        out = list_aggregated_tools_info(include_shadowed);
+    else
+        for (const auto& tool : tools_through(transforms_.size()))
+            out.push_back(info_from_tool(tool));
+    out.erase(std::remove_if(out.begin(), out.end(), [this](const client::ToolInfo& info)
+                             { return !component_enabled(tool_ref(info)); }),
+              out.end());
     return out;
 }
 
 Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforce_timeout) const
 {
+    if (!tool_enabled(name))
+        throw NotFoundError("tool not found: " + name);
     if (transforms_.empty())
         return invoke_aggregated_tool(name, args, enforce_timeout);
     if (auto tool = transformed_tool(name))
@@ -869,8 +916,32 @@ std::optional<client::ToolInfo> FastMCP::find_tool_info(const std::string& name)
         return std::nullopt;
     // A tool a server-level transform leaves unlisted but callable.
     if (auto tool = transformed_tool(name))
-        return info_from_tool(*tool);
+    {
+        auto info = info_from_tool(*tool);
+        if (component_enabled(tool_ref(info)))
+            return info;
+    }
     return std::nullopt;
+}
+
+bool FastMCP::tool_enabled(const std::string& name) const
+{
+    if (!has_visibility_rules())
+        return true;
+    std::vector<client::ToolInfo> candidates;
+    if (transforms_.empty())
+    {
+        for (auto& info : list_aggregated_tools_info(true))
+            if (info.name == name)
+                candidates.push_back(std::move(info));
+    }
+    else if (auto tool = transformed_tool(name))
+        candidates.push_back(info_from_tool(*tool));
+    // A name nothing lists here (a hashed app address) is judged where it resolves.
+    if (candidates.empty())
+        return true;
+    return std::any_of(candidates.begin(), candidates.end(), [this](const client::ToolInfo& info)
+                       { return component_enabled(tool_ref(info)); });
 }
 
 bool FastMCP::may_read_resource(const std::string& uri) const
@@ -1176,6 +1247,13 @@ std::vector<std::pair<std::string, const tools::Tool*>> FastMCP::list_all_tools(
     {
         if (tool && !tool_allowed(*tool, name))
             return;
+        if (tool)
+        {
+            auto ref = ComponentRef::of(*tool);
+            ref.name = name;
+            if (!component_enabled(ref))
+                return;
+        }
         if (seen.insert(name).second)
             result.emplace_back(std::move(name), tool);
     };
@@ -1190,7 +1268,8 @@ std::vector<std::pair<std::string, const tools::Tool*>> FastMCP::list_all_tools(
         for (const auto& tool : provider->list_tools_transformed())
         {
             const auto& name = tool.name();
-            if (!tool_allowed(tool, name) || !seen.insert(name).second)
+            if (!tool_allowed(tool, name) || !component_enabled(ComponentRef::of(tool)) ||
+                !seen.insert(name).second)
                 continue;
             provider_tools_cache_.push_back(tool);
             result.emplace_back(name, &provider_tools_cache_.back());
@@ -1358,7 +1437,7 @@ std::vector<resources::Resource> FastMCP::list_all_resources() const
 
     auto add_resource = [&](const resources::Resource& res)
     {
-        if (!resource_allowed(res))
+        if (!resource_allowed(res) || !component_enabled(ComponentRef::of(res)))
             return;
         if (seen.insert(res.uri).second)
             result.push_back(res);
@@ -1436,7 +1515,7 @@ std::vector<resources::ResourceTemplate> FastMCP::list_all_templates() const
 
     auto add_template = [&](const resources::ResourceTemplate& templ)
     {
-        if (!template_allowed(templ))
+        if (!template_allowed(templ) || !component_enabled(ComponentRef::of(templ)))
             return;
         resources::ResourceTemplate normalized = templ;
         if (!normalized.parameters.is_null())
@@ -1516,6 +1595,13 @@ std::vector<std::pair<std::string, const prompts::Prompt*>> FastMCP::list_all_pr
     {
         if (prompt && !prompt_allowed(*prompt, name))
             return;
+        if (prompt)
+        {
+            auto ref = ComponentRef::of(*prompt);
+            ref.name = name;
+            if (!component_enabled(ref))
+                return;
+        }
         if (seen.insert(name).second)
             result.emplace_back(std::move(name), prompt);
     };
@@ -1529,7 +1615,8 @@ std::vector<std::pair<std::string, const prompts::Prompt*>> FastMCP::list_all_pr
     {
         for (const auto& prompt : provider->list_prompts_transformed())
         {
-            if (!prompt_allowed(prompt, prompt.name) || !seen.insert(prompt.name).second)
+            if (!prompt_allowed(prompt, prompt.name) ||
+                !component_enabled(ComponentRef::of(prompt)) || !seen.insert(prompt.name).second)
                 continue;
             provider_prompts_cache_.push_back(prompt);
             result.emplace_back(prompt.name, &provider_prompts_cache_.back());
@@ -1806,6 +1893,8 @@ std::optional<resources::Resource> FastMCP::synthesize_prefab_resource(const std
 
 resources::ResourceContent FastMCP::read_resource(const std::string& uri, const Json& params) const
 {
+    if (!resource_enabled(uri))
+        throw HiddenResourceError("Unknown resource: " + uri);
     if (auto renderer = synthesize_prefab_resource(uri))
         return renderer->provider(params);
 
@@ -2008,6 +2097,22 @@ std::vector<prompts::PromptMessage> FastMCP::get_prompt(const std::string& name,
 
 prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const Json& args) const
 {
+    if (has_visibility_rules())
+    {
+        bool listed = false;
+        bool enabled = false;
+        for (const auto& [listed_name, prompt] : list_prompts_ignoring_visibility())
+            if (listed_name == name)
+            {
+                listed = true;
+                ComponentRef ref = prompt ? ComponentRef::of(*prompt)
+                                          : ComponentRef{ComponentKind::Prompt, name, {}, {}, {}};
+                ref.name = name;
+                enabled = enabled || component_enabled(ref);
+            }
+        if (listed && !enabled)
+            throw NotFoundError("prompt not found: " + name);
+    }
     // Try local prompts first; one the caller may not use is absent to it
     if (prompts_.has(name) && prompt_allowed(prompts_.get(name), name))
     {
@@ -2153,6 +2258,339 @@ FastMCP::resource_template(std::string uri_template, std::string name,
 {
     return resource_template(std::move(uri_template), std::move(name), std::move(provider),
                              parameters_schema_or_simple, ResourceTemplateOptions{});
+}
+
+} // namespace fastmcpp
+
+namespace fastmcpp
+{
+
+using providers::transforms::ComponentFilter;
+using providers::transforms::ComponentKind;
+using providers::transforms::ComponentRef;
+using providers::transforms::VisibilityRule;
+
+namespace
+{
+constexpr const char* kVisibilityRulesSuffix = ":_visibility_rules";
+
+std::string visibility_rules_key(const std::string& scope)
+{
+    return std::string("visibility:") + scope + kVisibilityRulesSuffix;
+}
+
+std::shared_ptr<const server::RequestScope> require_scope(const char* action)
+{
+    auto scope = server::current_request_scope();
+    if (!scope)
+        throw std::runtime_error(std::string(action) +
+                                 " needs a request being served: session visibility rules are "
+                                 "scoped to the client of a request.");
+    return scope;
+}
+
+std::string require_scope_key(const server::RequestScope& scope)
+{
+    auto key = server::session_scope_key(scope);
+    if (!key)
+        throw std::runtime_error(
+            "Session visibility rules are scoped to a client, and this unauthenticated request "
+            "carries no client identity: MCP 2026-07-28 HTTP connections have no session. Add "
+            "authentication to the server to scope rules to each user.");
+    return *key;
+}
+} // namespace
+
+FastMCP& FastMCP::enable(const ComponentFilter& filter, bool only)
+{
+    visibility_->enable(filter, only);
+    return *this;
+}
+
+FastMCP& FastMCP::disable(const ComponentFilter& filter)
+{
+    visibility_->disable(filter);
+    return *this;
+}
+
+std::vector<VisibilityRule> FastMCP::visibility_rules() const
+{
+    return visibility_->rules();
+}
+
+std::vector<VisibilityRule> FastMCP::session_visibility_rules() const
+{
+    auto scope = server::current_request_scope();
+    if (!scope || scope->server != this)
+        return {};
+    auto key = server::session_scope_key(*scope);
+    if (!key)
+        return {};
+    auto stored = session_state_store()->get(visibility_rules_key(*key));
+    std::vector<VisibilityRule> rules;
+    if (stored && stored->is_array())
+        for (const auto& rule : *stored)
+            rules.push_back(VisibilityRule::from_json(rule));
+    return rules;
+}
+
+void FastMCP::save_session_rules(std::vector<VisibilityRule> rules,
+                                 const std::optional<std::set<ComponentKind>>& kinds) const
+{
+    auto scope = require_scope("Changing session visibility");
+    const std::string key = visibility_rules_key(require_scope_key(*scope));
+    Json stored = Json::array();
+    for (const auto& rule : rules)
+        stored.push_back(rule.to_json());
+    session_state_store()->put(key, stored);
+
+    auto notify = [&](const char* method)
+    {
+        Json notification = {{"jsonrpc", "2.0"}, {"method", method}};
+        if (server::send_request_notification(notification))
+            return;
+        if (scope->session)
+            scope->session->send_notification(method);
+    };
+    auto affects = [&](ComponentKind kind) { return !kinds || kinds->count(kind) > 0; };
+    if (affects(ComponentKind::Tool))
+        notify("notifications/tools/list_changed");
+    if (affects(ComponentKind::Resource) || affects(ComponentKind::Template))
+        notify("notifications/resources/list_changed");
+    if (affects(ComponentKind::Prompt))
+        notify("notifications/prompts/list_changed");
+}
+
+namespace
+{
+std::vector<VisibilityRule> with_rule(std::vector<VisibilityRule> rules,
+                                      const ComponentFilter& filter, bool enabled)
+{
+    VisibilityRule rule;
+    static_cast<ComponentFilter&>(rule) = filter;
+    if (rule.components && rule.components->empty())
+        rule.components.reset();
+    rule.enabled = enabled;
+    rules.push_back(std::move(rule));
+    return rules;
+}
+
+std::optional<std::set<ComponentKind>> kinds_of(const ComponentFilter& filter)
+{
+    if (filter.components && !filter.components->empty())
+        return filter.components;
+    return std::nullopt;
+}
+} // namespace
+
+void FastMCP::enable_components(const ComponentFilter& filter) const
+{
+    require_scope_key(*require_scope("enable_components"));
+    save_session_rules(with_rule(session_visibility_rules(), filter, true), kinds_of(filter));
+}
+
+void FastMCP::disable_components(const ComponentFilter& filter) const
+{
+    require_scope_key(*require_scope("disable_components"));
+    save_session_rules(with_rule(session_visibility_rules(), filter, false), kinds_of(filter));
+}
+
+void FastMCP::reset_visibility() const
+{
+    save_session_rules({}, std::nullopt);
+}
+
+bool FastMCP::has_visibility_rules() const
+{
+    if (t_ignore_visibility > 0)
+        return false;
+    if (!visibility_->rules().empty())
+        return true;
+    return !session_visibility_rules().empty();
+}
+
+bool FastMCP::component_enabled(const ComponentRef& component) const
+{
+    if (t_ignore_visibility > 0)
+        return true;
+    bool enabled = providers::transforms::rules_enable(visibility_->rules(), component);
+    return providers::transforms::rules_enable(session_visibility_rules(), component, enabled);
+}
+
+std::vector<std::pair<std::string, const prompts::Prompt*>>
+FastMCP::list_prompts_ignoring_visibility() const
+{
+    IgnoreVisibility ignore;
+    return list_all_prompts();
+}
+
+bool FastMCP::resource_enabled(const std::string& uri) const
+{
+    if (!has_visibility_rules())
+        return true;
+    std::vector<resources::Resource> resources;
+    std::vector<resources::ResourceTemplate> templates;
+    {
+        IgnoreVisibility ignore;
+        resources = list_all_resources();
+        templates = list_all_templates();
+    }
+    for (const auto& res : resources)
+        if (res.uri == uri)
+            return component_enabled(ComponentRef::of(res));
+    for (auto& templ : templates)
+    {
+        bool matched = templ.match(uri).has_value();
+        if (!matched)
+        {
+            templ.parse();
+            matched = templ.match(uri).has_value();
+        }
+        if (matched)
+            return component_enabled(ComponentRef::of(templ));
+    }
+    return true;
+}
+
+} // namespace fastmcpp
+
+namespace fastmcpp
+{
+
+FastMCP::Lifespan FastMCP::Lifespan::operator|(Lifespan other) const
+{
+    Lifespan left = *this;
+    Lifespan composed;
+    composed.startup = [left, other](FastMCP& app)
+    {
+        Json merged = left.startup ? left.startup(app) : Json::object();
+        if (!merged.is_object())
+            merged = Json::object();
+        Json right;
+        try
+        {
+            right = other.startup ? other.startup(app) : Json::object();
+        }
+        catch (...)
+        {
+            if (left.teardown)
+                left.teardown(app, merged);
+            throw;
+        }
+        if (right.is_object())
+            for (auto it = right.begin(); it != right.end(); ++it)
+                merged[it.key()] = it.value();
+        return merged;
+    };
+    composed.teardown = [left, other](FastMCP& app, const Json& result)
+    {
+        std::exception_ptr first;
+        try
+        {
+            if (other.teardown)
+                other.teardown(app, result);
+        }
+        catch (...)
+        {
+            first = std::current_exception();
+        }
+        if (left.teardown)
+            left.teardown(app, result);
+        if (first)
+            std::rethrow_exception(first);
+    };
+    return composed;
+}
+
+void FastMCP::set_lifespan(Lifespan lifespan)
+{
+    std::lock_guard<std::mutex> lock(lifespan_->mutex);
+    if (lifespan_->running)
+        throw std::logic_error("set_lifespan: the lifespan is running");
+    lifespan_->lifespan = std::move(lifespan);
+}
+
+void FastMCP::start_lifespan()
+{
+    std::optional<Lifespan> lifespan;
+    {
+        std::lock_guard<std::mutex> lock(lifespan_->mutex);
+        if (lifespan_->running)
+            return;
+        lifespan_->running = true;
+        lifespan = lifespan_->lifespan;
+    }
+    std::size_t started_children = 0;
+    try
+    {
+        for (; started_children < mounted_.size(); ++started_children)
+            mounted_[started_children].app->start_lifespan();
+        Json result = lifespan && lifespan->startup ? lifespan->startup(*this) : Json::object();
+        std::lock_guard<std::mutex> lock(lifespan_->mutex);
+        lifespan_->result = result.is_object() ? result : Json::object();
+    }
+    catch (...)
+    {
+        for (std::size_t i = started_children; i > 0; --i)
+            mounted_[i - 1].app->stop_lifespan();
+        std::lock_guard<std::mutex> lock(lifespan_->mutex);
+        lifespan_->running = false;
+        throw;
+    }
+}
+
+void FastMCP::stop_lifespan()
+{
+    std::optional<Lifespan> lifespan;
+    Json result;
+    {
+        std::lock_guard<std::mutex> lock(lifespan_->mutex);
+        if (!lifespan_->running)
+            return;
+        lifespan = lifespan_->lifespan;
+        result = lifespan_->result;
+    }
+    std::exception_ptr first;
+    try
+    {
+        if (lifespan && lifespan->teardown)
+            lifespan->teardown(*this, result);
+    }
+    catch (...)
+    {
+        first = std::current_exception();
+    }
+    for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
+    {
+        try
+        {
+            it->app->stop_lifespan();
+        }
+        catch (...)
+        {
+            if (!first)
+                first = std::current_exception();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(lifespan_->mutex);
+        lifespan_->running = false;
+        lifespan_->result = Json::object();
+    }
+    if (first)
+        std::rethrow_exception(first);
+}
+
+bool FastMCP::lifespan_running() const
+{
+    std::lock_guard<std::mutex> lock(lifespan_->mutex);
+    return lifespan_->running;
+}
+
+Json FastMCP::lifespan_result() const
+{
+    std::lock_guard<std::mutex> lock(lifespan_->mutex);
+    return lifespan_->running ? lifespan_->result : Json::object();
 }
 
 } // namespace fastmcpp

@@ -3,6 +3,7 @@
 #include "fastmcpp/resources/resource.hpp"
 #include "fastmcpp/server/elicitation.hpp"
 #include "fastmcpp/server/request_notifications.hpp"
+#include "fastmcpp/server/request_scope.hpp"
 #include "fastmcpp/server/session.hpp"
 #include "fastmcpp/types.hpp"
 
@@ -18,6 +19,10 @@
 
 namespace fastmcpp
 {
+namespace providers::transforms
+{
+struct ComponentFilter;
+}
 namespace resources
 {
 class ResourceManager;
@@ -307,6 +312,47 @@ class Context
         }
         return default_value;
     }
+
+    /// Remove @p key from request state and, when present, session state.
+    void delete_state(const std::string& key)
+    {
+        state_.erase(key);
+        if (session_state_)
+            session_state_->erase(key);
+    }
+
+    // ---------------------------------------------------------------------
+    // The request being served (read from the handler's request scope)
+    // ---------------------------------------------------------------------
+
+    /// True while a background task (SEP-1686 or the tasks extension) runs
+    /// this code.
+    bool is_background_task() const;
+    /// The background task's id, when running in one.
+    std::optional<std::string> task_id() const;
+    /// The id of the request that started this execution: the current request,
+    /// or the one that submitted the background task.
+    std::optional<std::string> origin_request_id() const;
+    /// This request's per-request opt-in settings for extension @p identifier
+    /// (`_meta["io.modelcontextprotocol/clientCapabilities"].extensions`), or
+    /// nullopt when the client did not opt it in.
+    std::optional<Json> client_extension_settings(const std::string& identifier) const;
+    /// The value the server's lifespan produced, or an empty object.
+    Json lifespan_context() const;
+
+    /// Enable/disable components for this client only (see
+    /// FastMCP::enable_components). @throws std::runtime_error outside a
+    /// request served by a FastMCP handler, or when nothing identifies the
+    /// client.
+    void enable_components(const providers::transforms::ComponentFilter& filter) const;
+    void disable_components(const providers::transforms::ComponentFilter& filter) const;
+    void reset_visibility() const;
+
+    /// Close this request's response stream so the client reconnects with
+    /// Last-Event-ID and resumes from the server's event store. A no-op unless
+    /// the request is served over Streamable HTTP with an event store, by a
+    /// client at protocol 2025-11-25 or later.
+    void close_sse_stream() const;
 
     std::vector<std::string> state_keys() const
     {

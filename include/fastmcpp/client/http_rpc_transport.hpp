@@ -152,6 +152,18 @@ class HttpRpcTransport : public ITransport,
                              const std::unordered_map<std::string, std::string>& headers,
                              const std::string& body, const StreamSink& sink, StreamCancel& cancel);
 
+    /// GET @p path, for resuming a response stream with `Last-Event-ID`. Same
+    /// rules as post(). The default reports that resumption is unsupported.
+    virtual HttpResponse get(const std::string& url, const std::string& path,
+                             const std::unordered_map<std::string, std::string>& headers);
+
+    /// GET @p path and deliver the response incrementally, like post_stream():
+    /// a resumed stream can stay open after the reply it carries. The default
+    /// buffers through get().
+    virtual void get_stream(const std::string& url, const std::string& path,
+                            const std::unordered_map<std::string, std::string>& headers,
+                            const StreamSink& sink, StreamCancel& cancel);
+
     bool verify_ssl() const noexcept
     {
         return verify_ssl_;
@@ -196,6 +208,13 @@ class HttpRpcTransport : public ITransport,
     bool modern_routing_{false};
 
     std::function<void(const fastmcpp::Json&)> notification_callback_;
+
+    /// Resume a response stream that ended without the reply: GET with
+    /// `Last-Event-ID` (after the server's retry delay, 1 s by default), up to
+    /// two attempts in a row. Returns the messages read across reconnections.
+    std::vector<fastmcpp::Json> resume_stream(const std::string& url, const std::string& path,
+                                              std::string last_event_id, int retry_ms,
+                                              const fastmcpp::Json& request_id);
 };
 
 } // namespace fastmcpp::client

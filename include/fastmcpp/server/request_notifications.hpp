@@ -23,6 +23,8 @@ struct RequestNotifier
     /// (a 2026-07-28 request that did not opt in with
     /// `_meta["io.modelcontextprotocol/logLevel"]`).
     std::optional<std::string> min_log_level;
+    /// Ends the request's response stream early (resumable streams only).
+    std::function<void()> close_stream;
 };
 
 /// Installs @p notifier for the request this thread is serving, restoring the
@@ -50,6 +52,10 @@ std::string requested_log_level(const Json& params);
 /// Whether a `notifications/message` at @p level (debug … emergency) may go
 /// to @p notifier's client.
 bool log_level_allowed(const RequestNotifier& notifier, const std::string& level);
+
+/// Close the current request's response stream so the client resumes it.
+/// False when the request's stream cannot be resumed.
+bool close_request_stream();
 
 /// Send @p notification on the current request's stream. False when no
 /// request on this thread can carry notifications.

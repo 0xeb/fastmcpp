@@ -1,8 +1,11 @@
 #include "fastmcpp/server/context.hpp"
 
+#include "fastmcpp/app.hpp"
 #include "fastmcpp/exceptions.hpp"
+#include "fastmcpp/mcp/tasks.hpp"
 #include "fastmcpp/prompts/manager.hpp"
 #include "fastmcpp/resources/manager.hpp"
+#include "fastmcpp/server/extension.hpp"
 
 #include <sstream>
 
@@ -73,6 +76,75 @@ std::string Context::read_resource(const std::string& uri) const
     oss << "Metadata: " << resource.metadata.dump(2);
 
     return oss.str();
+}
+
+bool Context::is_background_task() const
+{
+    return !mcp::tasks::current_task_id().empty();
+}
+
+std::optional<std::string> Context::task_id() const
+{
+    auto id = mcp::tasks::current_task_id();
+    if (id.empty())
+        return std::nullopt;
+    return id;
+}
+
+std::optional<std::string> Context::origin_request_id() const
+{
+    if (auto scope = current_request_scope(); scope && scope->request_id)
+        return scope->request_id;
+    return request_id_;
+}
+
+std::optional<Json> Context::client_extension_settings(const std::string& identifier) const
+{
+    if (auto scope = current_request_scope(); scope && scope->meta)
+        return read_client_extension_settings(*scope->meta, identifier);
+    if (request_meta_)
+        return read_client_extension_settings(*request_meta_, identifier);
+    return std::nullopt;
+}
+
+namespace
+{
+const FastMCP& serving_app(const char* action)
+{
+    auto scope = current_request_scope();
+    if (!scope || !scope->server)
+        throw std::runtime_error(std::string(action) +
+                                 " needs a request served by a FastMCP handler");
+    return *scope->server;
+}
+} // namespace
+
+Json Context::lifespan_context() const
+{
+    auto scope = current_request_scope();
+    if (!scope || !scope->server)
+        return Json::object();
+    return scope->server->lifespan_result();
+}
+
+void Context::enable_components(const providers::transforms::ComponentFilter& filter) const
+{
+    serving_app("enable_components").enable_components(filter);
+}
+
+void Context::disable_components(const providers::transforms::ComponentFilter& filter) const
+{
+    serving_app("disable_components").disable_components(filter);
+}
+
+void Context::reset_visibility() const
+{
+    serving_app("reset_visibility").reset_visibility();
+}
+
+void Context::close_sse_stream() const
+{
+    close_request_stream();
 }
 
 } // namespace fastmcpp::server

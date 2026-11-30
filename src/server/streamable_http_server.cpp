@@ -6,6 +6,7 @@
 #include "fastmcpp/server/request_notifications.hpp"
 #include "fastmcpp/server/subscriptions.hpp"
 #include "fastmcpp/telemetry.hpp"
+#include "fastmcpp/util/http_methods.hpp"
 #include "fastmcpp/util/json.hpp"
 #include "http_auth_detail.hpp"
 
@@ -14,6 +15,8 @@
 #include <chrono>
 #include <httplib.h>
 #include <iomanip>
+#include <list>
+#include <map>
 #include <random>
 #include <sstream>
 
@@ -115,6 +118,185 @@ void write_reply(httplib::Response& res, const Json& reply, std::vector<Json> no
     res.set_content(body, "text/event-stream");
 }
 
+/// One SSE event as sse-starlette frames it.
+std::string sse_frame(const std::optional<std::string>& id, const Json* message,
+                      std::optional<int> retry = std::nullopt)
+{
+    std::string out;
+    if (id)
+        out += "id: " + *id + "\r\n";
+    if (message)
+        out += "event: message\r\ndata: " + message->dump() + "\r\n";
+    else
+        out += "data: \r\n";
+    if (retry)
+        out += "retry: " + std::to_string(*retry) + "\r\n";
+    out += "\r\n";
+    return out;
+}
+
+/// Protocol 2025-11-25 and later parse a priming event and may be told to
+/// reconnect.
+bool supports_resumption(const std::string& protocol_version)
+{
+    return protocol_version >= std::string("2025-11-25");
+}
+
+Json error_reply(const Json& message, int code, const std::string& text)
+{
+    return Json{{"jsonrpc", "2.0"},
+                {"id", message.contains("id") ? message["id"] : Json()},
+                {"error", {{"code", code}, {"message", text}}}};
+}
+
+} // namespace
+
+/// The SSE stream of one request: every message is stored, then written to
+/// whichever response is attached (none after close_sse_stream()).
+struct StreamableHttpServerWrapper::ResumableStream
+{
+    std::shared_ptr<EventStoreBase> store;
+    std::string stream_id;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::string> frames;
+    bool attached{false};
+    std::uint64_t generation{0};
+    bool finished{false};
+
+    void push(const Json& message, bool final_message)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const std::string id = store->store_event(stream_id, message);
+        if (attached)
+            frames.push_back(sse_frame(id, &message));
+        if (final_message)
+            finished = true;
+        cv.notify_all();
+    }
+
+    /// End the attached response gracefully after what is already queued;
+    /// later messages are only stored.
+    void detach()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        attached = false;
+        cv.notify_all();
+    }
+};
+
+struct StreamableHttpServerWrapper::ResumableRegistry
+{
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<EventStoreBase>> stores;
+    std::map<std::pair<std::string, std::string>, std::shared_ptr<ResumableStream>> live;
+    struct Worker
+    {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::list<Worker> workers;
+
+    void reap()
+    {
+        for (auto it = live.begin(); it != live.end();)
+        {
+            bool finished = false;
+            {
+                std::lock_guard<std::mutex> lock(it->second->mutex);
+                finished = it->second->finished && !it->second->attached;
+            }
+            it = finished ? live.erase(it) : std::next(it);
+        }
+        for (auto it = workers.begin(); it != workers.end();)
+        {
+            if (it->done->load())
+            {
+                if (it->thread.joinable())
+                    it->thread.join();
+                it = workers.erase(it);
+            }
+            else
+                ++it;
+        }
+    }
+};
+
+namespace
+{
+/// Attach @p stream to @p res: write @p opening, then each frame the stream
+/// produces, until its reply went out, it was detached, or another response
+/// took it over.
+/// @p opening runs under the stream's lock, so no message is stored between
+/// the frames it returns and the live ones that follow.
+template <typename Stream>
+void attach_frames(const std::shared_ptr<Stream>& stream, httplib::Response& res,
+                   const std::function<std::vector<std::string>()>& opening)
+{
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(stream->mutex);
+        // The first response keeps what the request queued before it was
+        // wired up; a resumption starts from its own replay.
+        std::deque<std::string> early;
+        if (stream->generation == 0)
+            early.swap(stream->frames);
+        ++stream->generation;
+        generation = stream->generation;
+        // A request that closed its stream before this point is not reopened.
+        const bool first = stream->generation == 1;
+        stream->attached = !stream->finished && (!first || stream->attached);
+        stream->frames.clear();
+        for (auto& frame : opening())
+            stream->frames.push_back(std::move(frame));
+        for (auto& frame : early)
+            stream->frames.push_back(std::move(frame));
+    }
+    res.status = 200;
+    res.set_header("Cache-Control", "no-cache, no-transform");
+    res.set_header("X-Accel-Buffering", "no");
+    res.set_chunked_content_provider(
+        "text/event-stream",
+        [stream, generation](size_t, httplib::DataSink& sink) -> bool
+        {
+            std::unique_lock<std::mutex> lock(stream->mutex);
+            stream->cv.wait_for(lock, std::chrono::milliseconds(250),
+                                [&]
+                                {
+                                    return !stream->frames.empty() || stream->finished ||
+                                           !stream->attached || stream->generation != generation;
+                                });
+            if (stream->generation != generation)
+                return false;
+            while (!stream->frames.empty())
+            {
+                std::string frame = std::move(stream->frames.front());
+                stream->frames.pop_front();
+                lock.unlock();
+                if (!sink.write(frame.data(), frame.size()))
+                    return false;
+                lock.lock();
+                if (stream->generation != generation)
+                    return false;
+            }
+            if (stream->finished || !stream->attached)
+            {
+                stream->attached = false;
+                lock.unlock();
+                sink.done();
+            }
+            return true;
+        },
+        [stream, generation](bool)
+        {
+            std::lock_guard<std::mutex> lock(stream->mutex);
+            if (stream->generation == generation)
+            {
+                stream->attached = false;
+                stream->frames.clear();
+            }
+        });
+}
 } // namespace
 
 void StreamableHttpServerWrapper::handle_modern_post(const httplib::Request& req,
@@ -412,6 +594,20 @@ StreamableHttpServerWrapper::StreamableHttpServerWrapper(
     }
 }
 
+void StreamableHttpServerWrapper::set_custom_routes(std::vector<fastmcpp::CustomRoute> routes)
+{
+    for (auto& route : routes)
+    {
+        route.method = fastmcpp::util::http::normalize_custom_route_method(std::move(route.method));
+        if (route.path.empty() || route.path.front() != '/')
+            throw ValidationError("CustomRoute.path must start with '/' (got '" + route.path +
+                                  "')");
+        if (!route.handler)
+            throw ValidationError("CustomRoute.handler is required");
+    }
+    custom_routes_ = std::move(routes);
+}
+
 StreamableHttpServerWrapper::~StreamableHttpServerWrapper()
 {
     stop();
@@ -482,6 +678,7 @@ bool StreamableHttpServerWrapper::start()
 
     bound_port_.store(0); // Reset the bound port's value.
     svr_ = std::make_unique<httplib::Server>();
+    resumable_ = event_store_ ? std::make_shared<ResumableRegistry>() : nullptr;
     host_origin_reject_ =
         install_host_origin_guard(*svr_, HostOriginGuard(host_origin_guard_options_), host_);
 
@@ -503,6 +700,12 @@ bool StreamableHttpServerWrapper::start()
             { return host_origin_reject_ && host_origin_reject_(req, res); },
             [this](httplib::Response& res) { apply_additional_response_headers(res); });
     }
+
+    for (const auto& route : custom_routes_)
+        detail::register_custom_route(
+            *svr_, route, [this](const httplib::Request& req, httplib::Response& res)
+            { return host_origin_reject_ && host_origin_reject_(req, res); },
+            [this](httplib::Response& res) { apply_additional_response_headers(res); });
 
     // Handle OPTIONS for CORS preflight
     svr_->Options(mcp_path_,
@@ -709,6 +912,12 @@ bool StreamableHttpServerWrapper::start()
                 std::optional<std::string> negotiated;
                 if (req.has_header("MCP-Protocol-Version"))
                     negotiated = req.get_header_value("MCP-Protocol-Version");
+                if (event_store_ && accept_types(req).second)
+                {
+                    res.set_header("Mcp-Session-Id", session_id);
+                    serve_resumable_post(req, res, message, session_id, negotiated);
+                    return;
+                }
                 CollectedNotifications collected;
                 Json response;
                 {
@@ -804,13 +1013,21 @@ bool StreamableHttpServerWrapper::start()
             // "No 'Access-Control-Allow-Origin' header is present" error.
             apply_additional_response_headers(res);
 
-            if (!detail::authenticate_request(auth_gate_, req, res))
+            auto admitted = detail::authenticate_request(auth_gate_, req, res);
+            if (!admitted)
                 return;
+            AccessTokenScope access_scope(*admitted);
 
             if (routes_to_modern(req))
             {
                 res.status = 405;
                 res.set_header("Allow", "POST");
+                return;
+            }
+
+            if (event_store_ && req.has_header("Last-Event-ID"))
+            {
+                serve_resumption(req, res);
                 return;
             }
 
@@ -829,67 +1046,75 @@ bool StreamableHttpServerWrapper::start()
     // Without this handler, httplib would fall back to its default 404 response,
     // which does not carry the configured CORS headers - causing browsers to report
     // a "No 'Access-Control-Allow-Origin' header is present" error.
-    svr_->Delete(mcp_path_,
-                 [this](const httplib::Request& req, httplib::Response& res)
-                 {
-                     apply_additional_response_headers(res);
+    svr_->Delete(
+        mcp_path_,
+        [this](const httplib::Request& req, httplib::Response& res)
+        {
+            apply_additional_response_headers(res);
 
-                     auto admitted = detail::authenticate_request(auth_gate_, req, res);
-                     if (!admitted)
-                         return;
-                     AccessTokenScope access_scope(*admitted);
+            auto admitted = detail::authenticate_request(auth_gate_, req, res);
+            if (!admitted)
+                return;
+            AccessTokenScope access_scope(*admitted);
 
-                     if (routes_to_modern(req))
-                     {
-                         res.status = 405;
-                         res.set_header("Allow", "POST");
-                         return;
-                     }
+            if (routes_to_modern(req))
+            {
+                res.status = 405;
+                res.set_header("Allow", "POST");
+                return;
+            }
 
-                     // Security: Check authentication if configured
-                     if (!auth_token_.empty())
-                     {
-                         auto auth_it = req.headers.find("Authorization");
-                         if (auth_it == req.headers.end() || !check_auth(auth_it->second))
-                         {
-                             res.status = 401;
-                             res.set_content("{\"error\":\"Unauthorized\"}", "application/json");
-                             return;
-                         }
-                     }
+            // Security: Check authentication if configured
+            if (!auth_token_.empty())
+            {
+                auto auth_it = req.headers.find("Authorization");
+                if (auth_it == req.headers.end() || !check_auth(auth_it->second))
+                {
+                    res.status = 401;
+                    res.set_content("{\"error\":\"Unauthorized\"}", "application/json");
+                    return;
+                }
+            }
 
-                     auto session_it = req.headers.find("Mcp-Session-Id");
-                     if (session_it == req.headers.end() || session_it->second.empty())
-                     {
-                         res.status = 400;
-                         res.set_content("{\"error\":\"Mcp-Session-Id header required\"}",
-                                         "application/json");
-                         return;
-                     }
+            auto session_it = req.headers.find("Mcp-Session-Id");
+            if (session_it == req.headers.end() || session_it->second.empty())
+            {
+                res.status = 400;
+                res.set_content("{\"error\":\"Mcp-Session-Id header required\"}",
+                                "application/json");
+                return;
+            }
 
-                     const std::string& session_id = session_it->second;
-                     bool did_remove = false;
-                     {
-                         std::lock_guard<std::mutex> lock(sessions_mutex_);
-                         auto owner = session_owners_.find(session_id);
-                         if (owner == session_owners_.end() || owner->second == current_principal())
-                         {
-                             did_remove = sessions_.erase(session_id) > 0;
-                             session_owners_.erase(session_id);
-                         }
-                     }
+            const std::string& session_id = session_it->second;
+            bool did_remove = false;
+            {
+                std::lock_guard<std::mutex> lock(sessions_mutex_);
+                auto owner = session_owners_.find(session_id);
+                if (owner == session_owners_.end() || owner->second == current_principal())
+                {
+                    did_remove = sessions_.erase(session_id) > 0;
+                    session_owners_.erase(session_id);
+                }
+            }
 
-                     if (did_remove)
-                     {
-                         res.status = 204; // No Content
-                     }
-                     else
-                     {
-                         res.status = 404;
-                         res.set_content("{\"error\":\"Invalid or expired session\"}",
-                                         "application/json");
-                     }
-                 });
+            if (did_remove && resumable_)
+            {
+                std::lock_guard<std::mutex> lock(resumable_->mutex);
+                resumable_->stores.erase(session_id);
+                for (auto it = resumable_->live.begin(); it != resumable_->live.end();)
+                    it = it->first.first == session_id ? resumable_->live.erase(it) : std::next(it);
+            }
+
+            if (did_remove)
+            {
+                res.status = 204; // No Content
+            }
+            else
+            {
+                res.status = 404;
+                res.set_content("{\"error\":\"Invalid or expired session\"}", "application/json");
+            }
+        });
 
     running_ = true;
 
@@ -919,6 +1144,178 @@ bool StreamableHttpServerWrapper::start()
     }
 
     return true;
+}
+
+void StreamableHttpServerWrapper::serve_resumable_post(const httplib::Request& req,
+                                                       httplib::Response& res, const Json& message,
+                                                       const std::string& session_id,
+                                                       const std::optional<std::string>& negotiated)
+{
+    const std::string version =
+        negotiated.value_or(message.value("method", "") == "initialize" &&
+                                    message.contains("params") && message["params"].is_object()
+                                ? message["params"].value("protocolVersion", "2025-03-26")
+                                : std::string("2025-03-26"));
+    const bool resumable = supports_resumption(version);
+
+    auto stream = std::make_shared<ResumableStream>();
+    // Attached from the start: what the request sends before the response is
+    // wired up still goes out on it.
+    stream->attached = true;
+    {
+        std::lock_guard<std::mutex> lock(resumable_->mutex);
+        resumable_->reap();
+        auto& store = resumable_->stores[session_id];
+        if (!store)
+            store = std::make_shared<SessionScopedEventStore>(event_store_, session_id);
+        stream->store = store;
+    }
+    stream->stream_id =
+        message.contains("id")
+            ? (message["id"].is_string() ? message["id"].get<std::string>() : message["id"].dump())
+            : std::string();
+    {
+        std::lock_guard<std::mutex> lock(resumable_->mutex);
+        resumable_->live[{session_id, stream->stream_id}] = stream;
+    }
+
+    // The priming event is stored before the request runs, so storage order is
+    // wire order.
+    std::vector<std::string> opening;
+    if (resumable)
+        opening.push_back(sse_frame(stream->store->store_event(stream->stream_id, std::nullopt),
+                                    nullptr, retry_interval_ms_));
+
+    auto notifier = std::make_shared<RequestNotifier>();
+    notifier->send = [stream](const Json& notification) { stream->push(notification, false); };
+    if (resumable)
+        notifier->close_stream = [stream] { stream->detach(); };
+
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    auto handler = handler_;
+    auto security = request_state_security_;
+    auto token = current_access_token_handle();
+    auto transport = telemetry::current_network_transport();
+    std::thread worker(
+        [stream, notifier, done, handler, security, token, transport, message, negotiated]()
+        {
+            AccessTokenScope access_scope(token);
+            std::optional<telemetry::NetworkTransportScope> network_scope;
+            if (transport)
+                network_scope.emplace(*transport);
+            Json reply;
+            {
+                RequestNotifierScope notifier_scope(notifier);
+                try
+                {
+                    reply = mcp::DualEraHandler(handler, security)
+                                .handle_handshake(message, negotiated);
+                }
+                catch (const fastmcpp::NotFoundError& e)
+                {
+                    reply = error_reply(message, -32601, e.what());
+                }
+                catch (const fastmcpp::ValidationError& e)
+                {
+                    reply = error_reply(message, -32602, e.what());
+                }
+                catch (const std::exception& e)
+                {
+                    reply = error_reply(message, -32603, e.what());
+                }
+            }
+            stream->push(reply, true);
+            done->store(true);
+        });
+    {
+        std::lock_guard<std::mutex> lock(resumable_->mutex);
+        resumable_->workers.push_back({std::move(worker), done});
+    }
+    attach_frames(stream, res, [&opening] { return std::move(opening); });
+    (void)req;
+}
+
+void StreamableHttpServerWrapper::serve_resumption(const httplib::Request& req,
+                                                   httplib::Response& res)
+{
+    if (!accept_types(req).second)
+    {
+        res.status = 406;
+        res.set_content("{\"error\":\"Not Acceptable: Client must accept text/event-stream\"}",
+                        "application/json");
+        return;
+    }
+    const std::string session_id = req.get_header_value("Mcp-Session-Id");
+    std::shared_ptr<EventStoreBase> store;
+    {
+        std::lock_guard<std::mutex> sessions_lock(sessions_mutex_);
+        auto owner = session_owners_.find(session_id);
+        if (session_id.empty() || sessions_.find(session_id) == sessions_.end() ||
+            (owner != session_owners_.end() && owner->second != current_principal()))
+        {
+            res.status = session_id.empty() ? 400 : 404;
+            res.set_content(session_id.empty() ? "{\"error\":\"Mcp-Session-Id header required\"}"
+                                               : "{\"error\":\"Invalid or expired session\"}",
+                            "application/json");
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(resumable_->mutex);
+        auto& slot = resumable_->stores[session_id];
+        if (!slot)
+            slot = std::make_shared<SessionScopedEventStore>(event_store_, session_id);
+        store = slot;
+    }
+    res.set_header("Mcp-Session-Id", session_id);
+    const std::string last_event_id = req.get_header_value("Last-Event-ID");
+    const std::string version = req.has_header("MCP-Protocol-Version")
+                                    ? req.get_header_value("MCP-Protocol-Version")
+                                    : std::string("2025-03-26");
+
+    // Replay what the store has; when the stream is still live, follow it.
+    std::vector<std::string> replayed;
+    std::optional<std::string> stream_id;
+    auto replay = [&]
+    {
+        replayed.clear();
+        stream_id = store->replay_events_after(
+            last_event_id, [&](const EventMessage& event)
+            { replayed.push_back(sse_frame(event.event_id, &event.message)); });
+    };
+    std::shared_ptr<ResumableStream> live;
+    replay();
+    if (stream_id)
+    {
+        std::lock_guard<std::mutex> lock(resumable_->mutex);
+        auto it = resumable_->live.find({session_id, *stream_id});
+        if (it != resumable_->live.end())
+            live = it->second;
+    }
+    if (!live)
+    {
+        res.status = 200;
+        res.set_header("Cache-Control", "no-cache, no-transform");
+        std::string body;
+        for (const auto& frame : replayed)
+            body += frame;
+        res.set_content(body, "text/event-stream");
+        return;
+    }
+    const bool resumable = supports_resumption(version);
+    const auto retry = retry_interval_ms_;
+    attach_frames(live, res,
+                  [&]
+                  {
+                      // Under the stream's lock: nothing is stored between the
+                      // replay and the live frames.
+                      replay();
+                      if (resumable)
+                          replayed.push_back(
+                              sse_frame(live->store->store_event(live->stream_id, std::nullopt),
+                                        nullptr, retry));
+                      return std::move(replayed);
+                  });
 }
 
 void StreamableHttpServerWrapper::close_listen_streams(std::chrono::milliseconds wait)
@@ -954,6 +1351,20 @@ void StreamableHttpServerWrapper::stop()
         svr_->stop();
     if (thread_.joinable())
         thread_.join();
+
+    if (resumable_)
+    {
+        std::list<ResumableRegistry::Worker> workers;
+        {
+            std::lock_guard<std::mutex> lock(resumable_->mutex);
+            workers.swap(resumable_->workers);
+            resumable_->live.clear();
+            resumable_->stores.clear();
+        }
+        for (auto& worker : workers)
+            if (worker.thread.joinable())
+                worker.thread.join();
+    }
 
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);

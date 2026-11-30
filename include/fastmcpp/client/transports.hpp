@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -111,6 +112,27 @@ class StdioTransport : public ITransport, public INotificationTransport
         return keep_alive_;
     }
 
+    /// Variables added to (or overriding) the inherited environment of the
+    /// subprocess. Takes effect on the next spawn.
+    void set_env(std::map<std::string, std::string> env)
+    {
+        env_ = std::move(env);
+    }
+    const std::map<std::string, std::string>& env() const noexcept
+    {
+        return env_;
+    }
+
+    /// Working directory of the subprocess (empty = inherit).
+    void set_cwd(std::string cwd)
+    {
+        cwd_ = std::move(cwd);
+    }
+    const std::string& cwd() const noexcept
+    {
+        return cwd_;
+    }
+
     /// Server notifications read while waiting for a response go here.
     void set_notification_callback(std::function<void(const fastmcpp::Json&)> callback) override;
 
@@ -126,6 +148,8 @@ class StdioTransport : public ITransport, public INotificationTransport
     std::optional<std::filesystem::path> log_file_;
     std::ostream* log_stream_ = nullptr;
     bool keep_alive_{true};
+    std::map<std::string, std::string> env_;
+    std::string cwd_;
     int64_t next_id_{1};
     std::function<void(const fastmcpp::Json&)> notification_callback_;
 
@@ -240,11 +264,21 @@ class StreamableHttpTransport : public HttpRpcTransport
     HttpResponse post(const std::string& url, const std::string& path,
                       const std::unordered_map<std::string, std::string>& headers,
                       const std::string& body) override;
+    HttpResponse get(const std::string& url, const std::string& path,
+                     const std::unordered_map<std::string, std::string>& headers) override;
+    void get_stream(const std::string& url, const std::string& path,
+                    const std::unordered_map<std::string, std::string>& headers,
+                    const StreamSink& sink, StreamCancel& cancel) override;
 
     void post_stream(const std::string& url, const std::string& path,
                      const std::unordered_map<std::string, std::string>& headers,
                      const std::string& body, const StreamSink& sink,
                      StreamCancel& cancel) override;
+
+  private:
+    void stream_request(const std::string& method, const std::string& url, const std::string& path,
+                        const std::unordered_map<std::string, std::string>& headers,
+                        const std::string& body, const StreamSink& sink, StreamCancel& cancel);
 };
 
 } // namespace fastmcpp::client

@@ -267,8 +267,8 @@ fastmcpp::Json StdioTransport::send_message(const std::string& route, const fast
             try
             {
                 state_->process.spawn(command_, args_,
-                                      proc::ProcessOptions{/*working_directory=*/{},
-                                                           /*environment=*/{},
+                                      proc::ProcessOptions{/*working_directory=*/cwd_,
+                                                           /*environment=*/env_,
                                                            /*inherit_environment=*/true,
                                                            /*redirect_stdin=*/true,
                                                            /*redirect_stdout=*/true,
@@ -428,8 +428,8 @@ fastmcpp::Json StdioTransport::send_message(const std::string& route, const fast
     try
     {
         process.spawn(command_, args_,
-                      proc::ProcessOptions{/*working_directory=*/{},
-                                           /*environment=*/{},
+                      proc::ProcessOptions{/*working_directory=*/cwd_,
+                                           /*environment=*/env_,
                                            /*inherit_environment=*/true,
                                            /*redirect_stdin=*/true,
                                            /*redirect_stdout=*/true,
@@ -1004,8 +1004,47 @@ StreamableHttpTransport::post(const std::string& url, const std::string& path,
     return HttpResponse{res->status, to_multimap(res->headers), res->body};
 }
 
+HttpResponse
+StreamableHttpTransport::get(const std::string& url, const std::string& path,
+                             const std::unordered_map<std::string, std::string>& headers)
+{
+    httplib::Client cli(url.c_str());
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+    cli.enable_server_certificate_verification(verify_ssl());
+#endif
+    cli.set_connection_timeout(30, 0);
+    cli.set_read_timeout(300, 0);
+    cli.set_follow_location(false);
+
+    httplib::Headers request_headers;
+    for (const auto& [key, value] : headers)
+        request_headers.emplace(key, value);
+
+    auto res = cli.Get(path.c_str(), request_headers);
+    if (!res)
+        throw fastmcpp::TransportError("StreamableHttp request failed: no response");
+
+    return HttpResponse{res->status, to_multimap(res->headers), res->body};
+}
+
+void StreamableHttpTransport::get_stream(
+    const std::string& url, const std::string& path,
+    const std::unordered_map<std::string, std::string>& headers, const StreamSink& sink,
+    StreamCancel& cancel)
+{
+    stream_request("GET", url, path, headers, std::string(), sink, cancel);
+}
+
 void StreamableHttpTransport::post_stream(
     const std::string& url, const std::string& path,
+    const std::unordered_map<std::string, std::string>& headers, const std::string& body,
+    const StreamSink& sink, StreamCancel& cancel)
+{
+    stream_request("POST", url, path, headers, body, sink, cancel);
+}
+
+void StreamableHttpTransport::stream_request(
+    const std::string& method, const std::string& url, const std::string& path,
     const std::unordered_map<std::string, std::string>& headers, const std::string& body,
     const StreamSink& sink, StreamCancel& cancel)
 {
@@ -1019,13 +1058,16 @@ void StreamableHttpTransport::post_stream(
     cli.set_follow_location(false);
 
     httplib::Request req;
-    req.method = "POST";
+    req.method = method;
     req.path = path;
     for (const auto& [key, value] : headers)
         req.headers.emplace(key, value);
-    req.body = body;
-    if (!req.has_header("Content-Type"))
-        req.set_header("Content-Type", "application/json");
+    if (method == "POST")
+    {
+        req.body = body;
+        if (!req.has_header("Content-Type"))
+            req.set_header("Content-Type", "application/json");
+    }
     req.response_handler = [&](const httplib::Response& response)
     { return !sink.on_head || sink.on_head(response.status, to_multimap(response.headers)); };
     req.content_receiver = [&](const char* data, size_t len, uint64_t, uint64_t)

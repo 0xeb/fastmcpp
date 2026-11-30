@@ -14,7 +14,7 @@
 fastmcpp is a C++ port of [fastmcp](https://github.com/PrefectHQ/fastmcp): MCP servers and clients
 with tools, resources, prompts, providers and middleware, over STDIO, HTTP/SSE and Streamable HTTP.
 
-**Version:** 4.2.6.10. The first three numbers are the fastmcp release it matches; the fourth is a
+**Version:** 4.2.6.11. The first three numbers are the fastmcp release it matches; the fourth is a
 fastmcpp-only fix on top.
 
 ## Features
@@ -22,17 +22,23 @@ fastmcpp-only fix on top.
 - Server and client for MCP `2025-11-25` (default) and earlier handshake revisions, negotiated per
   client, plus the sessionless `2026-07-28` protocol from the same server.
 - Transports: STDIO, HTTP/SSE, Streamable HTTP. HTTPS clients through WinHTTP (Windows) or libcurl
-  (any platform).
+  (any platform). Resumable Streamable HTTP responses: an `EventStore` keeps what a stream sent,
+  `Context::close_sse_stream()` ends it early, and clients reconnect with `Last-Event-ID`.
 - `FastMCP` application: tools, resources, resource templates, prompts, mounting, providers
   (local, filesystem, OpenAPI, skills, proxy with Skills forwarding) and transforms (namespace,
   visibility, tool transform, version filter, BM25 / regex / Jev search, prompts/resources as
   tools), on a provider or the whole server. `BulkToolCaller` batches tool calls.
+- Visibility rules by name, key, version, tag or component type, server-wide or per client
+  (`Context::enable_components`), and `ComponentManager` HTTP routes to switch them. Composable
+  lifespans, and `inspect_fastmcp` for a JSON manifest of a server.
 - Middleware: logging (plain and structured), timing (per operation), caching, rate limiting
   (token bucket and sliding window), retries, error handling, ping, response limiting, usage
   metrics. Clients receive server log messages and notifications (`set_log_handler`,
   `MessageHandler`).
-- Elicitation, sampling, progress, completions, `subscriptions/listen`, background tasks,
-  extensions and skills.
+- Elicitation, sampling (OpenAI-compatible, Anthropic and Gemini handlers), progress, completions,
+  `subscriptions/listen`, background tasks, extensions and skills.
+- `MCPConfig` (`mcpServers` files): stdio and remote servers, tool transforms and tag filters,
+  `ClientGroup` from a config.
 - Client auth: bearer token, OAuth (discovery, dynamic registration, PKCE, refresh), client
   credentials and `private_key_jwt` (RFC 7523).
 - Server auth: JWT, introspection and static-token verifiers, protected resource metadata,
@@ -77,7 +83,7 @@ cmake --build build --config Release -j
 | `FASTMCPP_ENABLE_POST_STREAMING` | OFF | Streamed POST responses (libcurl) |
 | `FASTMCPP_FETCH_CURL` | ON | Fetch and build libcurl when it is not found |
 | `FASTMCPP_ENABLE_OPENSSL` | OFF | HTTPS for the cpp-httplib transports |
-| `FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS` | OFF | Built-in OpenAI/Anthropic sampling handlers |
+| `FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS` | OFF | Built-in OpenAI/Anthropic/Gemini sampling handlers |
 | `FASTMCPP_ENABLE_SERVER_AUTH` | OFF | JOSE: `JWTVerifier`, `JWTIssuer`, CIMD and ID-JAG assertions, `private_key_jwt` signing, `OAuthProxy`/`OIDCProxy` (CNG on Windows, OpenSSL 3 elsewhere) |
 
 ### HTTPS

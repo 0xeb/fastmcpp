@@ -23,6 +23,11 @@ void report_status_message(const std::string& message)
     tls_task.fn(tls_task.ctx, tls_task.task_id, message);
 }
 
+std::string current_task_id()
+{
+    return tls_task.task_id;
+}
+
 namespace detail
 {
 void set_current_task(void* ctx, StatusMessageFn fn, std::string task_id)

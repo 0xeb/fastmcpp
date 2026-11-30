@@ -36,7 +36,22 @@ SseEvent parse_block(const std::string& chunk)
                 data_part.erase(0, 1);
             event.data += data_part;
         }
-        // `id:`, `retry:` and comment lines are not used by any caller here.
+        else if (line.rfind("id:", 0) == 0)
+        {
+            event.id = line.substr(3);
+            if (!event.id.empty() && event.id[0] == ' ')
+                event.id.erase(0, 1);
+            event.has_id = true;
+        }
+        else if (line.rfind("retry:", 0) == 0)
+        {
+            std::string value = line.substr(6);
+            if (!value.empty() && value[0] == ' ')
+                value.erase(0, 1);
+            if (!value.empty() && value.find_first_not_of("0123456789") == std::string::npos &&
+                value.size() < 10)
+                event.retry = std::stoi(value);
+        }
 
         if (line_end == std::string::npos)
             break;
@@ -69,7 +84,7 @@ void SseEventStream::drain(const Sink& sink)
         const SseEvent event = parse_block(buffer_.substr(pos, sep - pos));
         pos = sep + sep_len;
 
-        if (!event.data.empty())
+        if (!event.data.empty() || (emit_id_only_ && (event.has_id || event.retry >= 0)))
             sink(event);
     }
 
@@ -96,7 +111,7 @@ void SseEventStream::flush(const Sink& sink)
     const SseEvent event = parse_block(buffer_);
     buffer_.clear();
 
-    if (!event.data.empty())
+    if (!event.data.empty() || (emit_id_only_ && (event.has_id || event.retry >= 0)))
         sink(event);
 }
 

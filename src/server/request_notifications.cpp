@@ -59,6 +59,15 @@ bool log_level_allowed(const RequestNotifier& notifier, const std::string& level
     return min >= 0 && at >= min;
 }
 
+bool close_request_stream()
+{
+    auto notifier = t_notifier;
+    if (!notifier || !notifier->close_stream)
+        return false;
+    notifier->close_stream();
+    return true;
+}
+
 bool send_request_notification(const Json& notification)
 {
     auto notifier = t_notifier;

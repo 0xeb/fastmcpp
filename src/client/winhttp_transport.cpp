@@ -209,10 +209,31 @@ HttpResponse WinHttpTransport::post(const std::string& url, const std::string& p
     return send("POST", url, path, headers, body);
 }
 
+HttpResponse WinHttpTransport::get(const std::string& url, const std::string& path,
+                                   const std::unordered_map<std::string, std::string>& headers)
+{
+    return send("GET", url, path, headers, std::string());
+}
+
 void WinHttpTransport::post_stream(const std::string& url, const std::string& path,
                                    const std::unordered_map<std::string, std::string>& headers,
                                    const std::string& body, const StreamSink& sink,
                                    StreamCancel& cancel)
+{
+    stream("POST", url, path, headers, body, sink, cancel);
+}
+
+void WinHttpTransport::get_stream(const std::string& url, const std::string& path,
+                                  const std::unordered_map<std::string, std::string>& headers,
+                                  const StreamSink& sink, StreamCancel& cancel)
+{
+    stream("GET", url, path, headers, std::string(), sink, cancel);
+}
+
+void WinHttpTransport::stream(const std::string& method, const std::string& url,
+                              const std::string& path,
+                              const std::unordered_map<std::string, std::string>& headers,
+                              const std::string& body, const StreamSink& sink, StreamCancel& cancel)
 {
     const auto target = detail::parse_url(url);
     const auto host = widen(target.host);
@@ -225,7 +246,8 @@ void WinHttpTransport::post_stream(const std::string& url, const std::string& pa
                                        std::to_string(::GetLastError()));
 
     const DWORD flags = target.is_https ? WINHTTP_FLAG_SECURE : 0u;
-    Handle request(::WinHttpOpenRequest(connection, L"POST", wide_path.c_str(), nullptr,
+    const auto wide_method = widen(method);
+    Handle request(::WinHttpOpenRequest(connection, wide_method.c_str(), wide_path.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
     if (!request)
         throw fastmcpp::TransportError("WinHttpTransport: WinHttpOpenRequest failed, error " +

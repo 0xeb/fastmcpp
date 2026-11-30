@@ -11,6 +11,7 @@
 #include "fastmcpp/proxy.hpp"
 #include "fastmcpp/server/extension.hpp"
 #include "fastmcpp/server/middleware_pipeline.hpp"
+#include "fastmcpp/server/request_scope.hpp"
 #include "fastmcpp/server/sse_server.hpp"
 #include "fastmcpp/server/tasks_extension.hpp"
 #include "fastmcpp/telemetry.hpp"
@@ -2604,6 +2605,45 @@ with_param_header_check(std::function<std::vector<client::ToolInfo>()> listing,
     };
 }
 
+// Installs the facts about each request for code the handler calls.
+static std::function<fastmcpp::Json(const fastmcpp::Json&)>
+with_request_scope(const FastMCP& app, SessionAccessor session_accessor,
+                   std::function<fastmcpp::Json(const fastmcpp::Json&)> inner)
+{
+    return [&app, session_accessor = std::move(session_accessor),
+            inner = std::move(inner)](const fastmcpp::Json& message) -> fastmcpp::Json
+    {
+        if (!message.is_object() || !message.contains("method"))
+            return inner(message);
+        auto scope = std::make_shared<server::RequestScope>();
+        scope->server = &app;
+        const fastmcpp::Json params = message.value("params", fastmcpp::Json::object());
+        if (message.contains("id") && !message["id"].is_null())
+            scope->request_id =
+                message["id"].is_string() ? message["id"].get<std::string>() : message["id"].dump();
+        const std::string sid = params.is_object() ? extract_session_id(params) : std::string();
+        if (!sid.empty())
+        {
+            scope->session_id = sid;
+            if (session_accessor)
+                scope->session = session_accessor(sid);
+        }
+        if (params.is_object())
+        {
+            if (params.contains("_meta") && params["_meta"].is_object())
+                scope->meta = params["_meta"];
+            scope->modern = era_of_request(params) == protocol::Era::Modern;
+            const std::string version = wire_version_of_request(params);
+            if (!version.empty())
+                scope->protocol_version = version;
+        }
+        if (auto transport = telemetry::current_network_transport())
+            scope->transport = transport->transport == "pipe" ? "stdio" : "http";
+        server::RequestScopeGuard guard(std::move(scope));
+        return inner(message);
+    };
+}
+
 // FastMCP handler - supports mounted apps with aggregation
 /// Run the registered middleware pipeline around @p core. With no middleware
 /// registered `core` is called directly.
@@ -3518,10 +3558,13 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
         }
     };
 
-    return with_param_header_check(
-        [&app] { return app.list_all_tools_info(); },
-        with_prefab_rebinding(app,
-                              with_middleware(app, std::move(core), std::move(session_accessor))));
+    auto scope_accessor = session_accessor;
+    return with_request_scope(
+        app, std::move(scope_accessor),
+        with_param_header_check(
+            [&app] { return app.list_all_tools_info(); },
+            with_prefab_rebinding(
+                app, with_middleware(app, std::move(core), std::move(session_accessor)))));
 }
 
 // ProxyApp handler - supports proxying to backend server
@@ -4459,10 +4502,13 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                                  e.what());
         }
     };
-    return with_param_header_check(
-        [&app] { return app.list_all_tools_info(); },
-        with_prefab_rebinding(app,
-                              with_middleware(app, std::move(core), std::move(session_accessor))));
+    auto scope_accessor = session_accessor;
+    return with_request_scope(
+        app, std::move(scope_accessor),
+        with_param_header_check(
+            [&app] { return app.list_all_tools_info(); },
+            with_prefab_rebinding(
+                app, with_middleware(app, std::move(core), std::move(session_accessor)))));
 }
 
 std::function<fastmcpp::Json(const fastmcpp::Json&)>

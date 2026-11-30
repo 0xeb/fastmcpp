@@ -165,4 +165,35 @@ std::vector<fastmcpp::Json> parse_sse_messages(const std::string& body)
     return messages;
 }
 
+SseBody parse_sse_body(const std::string& body)
+{
+    SseEventStream framer;
+    framer.set_emit_id_only(true);
+    SseBody out;
+    auto sink = [&out](const SseEvent& event)
+    {
+        if (event.has_id)
+            out.last_event_id = event.id;
+        if (event.retry >= 0)
+            out.retry_ms = event.retry;
+        std::string data = event.data;
+        const auto first = data.find_first_not_of(" \t");
+        if (first == std::string::npos)
+            return;
+        data = data.substr(first);
+        if (data == "[DONE]")
+            return;
+        try
+        {
+            out.messages.push_back(fastmcpp::util::json::parse(data));
+        }
+        catch (const std::exception&)
+        {
+        }
+    };
+    framer.feed(body.data(), body.size(), sink);
+    framer.flush(sink);
+    return out;
+}
+
 } // namespace fastmcpp::client::detail

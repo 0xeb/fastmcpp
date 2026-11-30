@@ -65,6 +65,11 @@ class WinHttpTransport : public HttpRpcTransport
     HttpResponse post(const std::string& url, const std::string& path,
                       const std::unordered_map<std::string, std::string>& headers,
                       const std::string& body) override;
+    HttpResponse get(const std::string& url, const std::string& path,
+                     const std::unordered_map<std::string, std::string>& headers) override;
+    void get_stream(const std::string& url, const std::string& path,
+                    const std::unordered_map<std::string, std::string>& headers,
+                    const StreamSink& sink, StreamCancel& cancel) override;
 
     void post_stream(const std::string& url, const std::string& path,
                      const std::unordered_map<std::string, std::string>& headers,
@@ -72,6 +77,10 @@ class WinHttpTransport : public HttpRpcTransport
                      StreamCancel& cancel) override;
 
   private:
+    void stream(const std::string& method, const std::string& url, const std::string& path,
+                const std::unordered_map<std::string, std::string>& headers,
+                const std::string& body, const StreamSink& sink, StreamCancel& cancel);
+
     /// Delegated to from the public constructor so the endpoint is split once.
     WinHttpTransport(std::pair<std::string, std::string> endpoint,
                      std::unordered_map<std::string, std::string> headers, bool verify_ssl);

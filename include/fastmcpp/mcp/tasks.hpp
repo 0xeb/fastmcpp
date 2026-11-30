@@ -16,6 +16,9 @@ static constexpr int kDefaultMinimumCheckIntervalMs = 500;
 /// No-op if called outside a background task context.
 void report_status_message(const std::string& message);
 
+/// The id of the background task running on this thread, or empty.
+std::string current_task_id();
+
 namespace detail
 {
 using StatusMessageFn = void (*)(void* ctx, const std::string& task_id, const std::string& message);

@@ -3,7 +3,10 @@
 #include "../internal/env.hpp"
 #include "fastmcpp/exceptions.hpp"
 
+#include <map>
 #include <mutex>
+#include <random>
+#include <set>
 
 #ifdef FASTMCPP_HAS_CURL
 #include <curl/curl.h>
@@ -622,7 +625,372 @@ static fastmcpp::Json anthropic_response_to_mcp_result(const fastmcpp::Json& res
         {"role", "assistant"}, {"model", model}, {"stopReason", stop_reason}, {"content", content}};
 }
 
+// ---------------------------------------------------------------------------
+// Google GenAI (Gemini REST generateContent)
+// ---------------------------------------------------------------------------
+
+static const std::set<std::string> kSchemaKeywords = {"type",  "properties", "$ref",  "items",
+                                                      "allOf", "oneOf",      "anyOf", "required"};
+static const std::set<std::string> kMetadataKeys = {"title", "description", "deprecated",
+                                                    "readOnly", "writeOnly"};
+static const std::set<std::string> kLiteralKeys = {"default", "const", "examples", "example",
+                                                   "enum"};
+static const std::set<std::string> kSubschemaMapKeys = {
+    "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"};
+static const std::set<std::string> kSubschemaListKeys = {"allOf", "anyOf", "oneOf", "prefixItems"};
+static const std::set<std::string> kSubschemaValueKeys = {"items",
+                                                          "additionalItems",
+                                                          "additionalProperties",
+                                                          "contains",
+                                                          "contentSchema",
+                                                          "propertyNames",
+                                                          "unevaluatedItems",
+                                                          "unevaluatedProperties",
+                                                          "if",
+                                                          "then",
+                                                          "else",
+                                                          "not"};
+
+/// Remove schema `title` metadata (Gemini rejects it as MALFORMED_FUNCTION_CALL),
+/// leaving literal values and extension payloads alone.
+static void prune_titles(fastmcpp::Json& node, bool in_schema, int depth = 0)
+{
+    if (depth > 50)
+        return;
+    if (node.is_array())
+    {
+        for (auto& item : node)
+            prune_titles(item, in_schema, depth + 1);
+        return;
+    }
+    if (!node.is_object())
+        return;
+    if (in_schema && node.contains("title") && node["title"].is_string())
+    {
+        bool structural = false;
+        bool only_metadata = true;
+        for (auto it = node.begin(); it != node.end(); ++it)
+        {
+            structural = structural || kSchemaKeywords.count(it.key()) > 0;
+            only_metadata = only_metadata && kMetadataKeys.count(it.key()) > 0;
+        }
+        if (structural || only_metadata)
+            node.erase("title");
+    }
+    for (auto it = node.begin(); it != node.end(); ++it)
+    {
+        const std::string& key = it.key();
+        auto& value = it.value();
+        if (!in_schema)
+            prune_titles(value, false, depth + 1);
+        else if (kSubschemaMapKeys.count(key) && value.is_object())
+            for (auto sub = value.begin(); sub != value.end(); ++sub)
+                prune_titles(sub.value(), true, depth + 1);
+        else if (kLiteralKeys.count(key))
+            continue;
+        else if (kSubschemaListKeys.count(key) && value.is_array())
+            for (auto& item : value)
+                prune_titles(item, true, depth + 1);
+        else if (kSubschemaValueKeys.count(key))
+            prune_titles(value, true, depth + 1);
+        else
+            prune_titles(value, false, depth + 1);
+    }
+}
+
+static const std::set<std::string> kGeminiFunctionResponseImageMimes = {"image/jpeg", "image/png",
+                                                                        "image/webp"};
+
+static fastmcpp::Json google_part(const fastmcpp::Json& block,
+                                  const std::map<std::string, std::string>& tool_names)
+{
+    const std::string type = block.value("type", "");
+    if (type == "text")
+        return fastmcpp::Json{{"text", block.value("text", "")}};
+    if (type == "image" || type == "audio")
+        return fastmcpp::Json{
+            {"inlineData",
+             {{"mimeType", block.value("mimeType", "")}, {"data", block.value("data", "")}}}};
+    if (type == "tool_use")
+        // Parts built from protocol data carry no model signature; Gemini 3+
+        // accepts this documented bypass value instead.
+        return fastmcpp::Json{
+            {"functionCall",
+             {{"name", block.value("name", "")},
+              {"args", block.contains("input") ? block["input"] : fastmcpp::Json::object()}}},
+            {"thoughtSignature", "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="}};
+    if (type == "tool_result")
+    {
+        std::string text;
+        fastmcpp::Json images = fastmcpp::Json::array();
+        if (block.contains("content"))
+            for (const auto& item : normalize_content_to_array(block["content"]))
+            {
+                const std::string item_type = item.value("type", "");
+                if (item_type == "text")
+                    text += item.value("text", "");
+                else if (item_type == "image")
+                {
+                    const std::string mime = item.value("mimeType", "");
+                    if (!kGeminiFunctionResponseImageMimes.count(mime))
+                        throw std::invalid_argument(
+                            "Unsupported image MIME type for Gemini function responses: '" + mime +
+                            "'");
+                    images.push_back(
+                        {{"inlineData", {{"mimeType", mime}, {"data", item.value("data", "")}}}});
+                }
+                else
+                    throw std::invalid_argument("Unsupported tool result content type: " +
+                                                item_type);
+            }
+        const std::string id = block.value("toolUseId", "");
+        auto name = tool_names.find(id);
+        if (name == tool_names.end())
+            throw std::invalid_argument("No matching ToolUseContent found for tool_use_id '" + id +
+                                        "'");
+        fastmcpp::Json response = {{"name", name->second}, {"response", {{"result", text}}}};
+        if (!images.empty())
+            response["parts"] = images;
+        return fastmcpp::Json{{"functionResponse", response}};
+    }
+    throw std::invalid_argument("Unsupported content type: " + type);
+}
+
+static fastmcpp::Json build_google_contents(const fastmcpp::Json& params)
+{
+    fastmcpp::Json contents = fastmcpp::Json::array();
+    if (!params.contains("messages") || !params["messages"].is_array())
+        return contents;
+    std::map<std::string, std::string> tool_names;
+    for (const auto& msg : params["messages"])
+        if (msg.is_object() && msg.contains("content"))
+            for (const auto& block : normalize_content_to_array(msg["content"]))
+                if (block.value("type", "") == "tool_use")
+                {
+                    const std::string id = block.value("id", "");
+                    const std::string name = block.value("name", "");
+                    auto existing = tool_names.find(id);
+                    if (existing != tool_names.end() && existing->second != name)
+                        throw std::invalid_argument("Conflicting function names for tool-use ID '" +
+                                                    id + "'");
+                    tool_names[id] = name;
+                }
+    for (const auto& msg : params["messages"])
+    {
+        if (!msg.is_object())
+            continue;
+        const std::string role = msg.value("role", "");
+        if (role != "user" && role != "assistant")
+            throw std::invalid_argument("Invalid message role: " + role);
+        fastmcpp::Json parts = fastmcpp::Json::array();
+        if (msg.contains("content"))
+            for (const auto& block : normalize_content_to_array(msg["content"]))
+                parts.push_back(google_part(block, tool_names));
+        contents.push_back({{"role", role == "user" ? "user" : "model"}, {"parts", parts}});
+    }
+    return contents;
+}
+
+static std::string google_model(const fastmcpp::Json& params, const std::string& default_model)
+{
+    if (params.contains("modelPreferences") && params["modelPreferences"].is_object())
+    {
+        const auto& prefs = params["modelPreferences"];
+        if (prefs.contains("hints") && prefs["hints"].is_array())
+            for (const auto& hint : prefs["hints"])
+            {
+                std::string name;
+                if (hint.is_object() && hint.contains("name") && hint["name"].is_string())
+                    name = hint["name"].get<std::string>();
+                else if (hint.is_string())
+                    name = hint.get<std::string>();
+                if (name.rfind("gemini", 0) == 0)
+                    return name;
+            }
+    }
+    return default_model;
+}
+
+static fastmcpp::Json build_google_request(const fastmcpp::Json& params,
+                                           const GoogleGenaiOptions& options)
+{
+    fastmcpp::Json request = {{"contents", build_google_contents(params)}};
+    if (params.contains("systemPrompt") && params["systemPrompt"].is_string())
+        request["systemInstruction"] = {
+            {"role", "user"},
+            {"parts", fastmcpp::Json::array({{{"text", params["systemPrompt"]}}})}};
+    fastmcpp::Json generation = fastmcpp::Json::object();
+    if (params.contains("temperature") && params["temperature"].is_number())
+        generation["temperature"] = params["temperature"];
+    if (params.contains("maxTokens") && params["maxTokens"].is_number_integer())
+        generation["maxOutputTokens"] = params["maxTokens"];
+    if (params.contains("stopSequences") && params["stopSequences"].is_array())
+        generation["stopSequences"] = params["stopSequences"];
+    if (options.thinking_budget)
+        generation["thinkingConfig"] = {{"thinkingBudget", *options.thinking_budget}};
+    if (!generation.empty())
+        request["generationConfig"] = generation;
+    if (params.contains("tools") && params["tools"].is_array() && !params["tools"].empty())
+    {
+        fastmcpp::Json tools = fastmcpp::Json::array();
+        for (const auto& tool : params["tools"])
+        {
+            fastmcpp::Json schema = tool.contains("inputSchema") && tool["inputSchema"].is_object()
+                                        ? tool["inputSchema"]
+                                        : fastmcpp::Json::object();
+            prune_titles(schema, true);
+            tools.push_back(
+                {{"functionDeclarations",
+                  fastmcpp::Json::array({{{"name", tool.value("name", "")},
+                                          {"description", tool.contains("description") &&
+                                                                  tool["description"].is_string()
+                                                              ? tool["description"]
+                                                              : fastmcpp::Json("")},
+                                          {"parametersJsonSchema", schema}}})}});
+        }
+        request["tools"] = tools;
+        std::string mode = "AUTO";
+        if (params.contains("toolChoice") && params["toolChoice"].is_object())
+        {
+            const std::string choice = params["toolChoice"].value("mode", "");
+            if (choice == "required")
+                mode = "ANY";
+            else if (choice == "none")
+                mode = "NONE";
+        }
+        request["toolConfig"] = {{"functionCallingConfig", {{"mode", mode}}}};
+    }
+    return request;
+}
+
+static std::string google_stop_reason(const fastmcpp::Json& candidate)
+{
+    return candidate.value("finishReason", "") == "MAX_TOKENS" ? "maxTokens" : "endTurn";
+}
+
+static std::string random_hex8()
+{
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    for (int i = 0; i < 8; ++i)
+        out.push_back(digits[rng() % 16]);
+    return out;
+}
+
+static fastmcpp::Json google_result(const fastmcpp::Json& response, const std::string& model,
+                                    bool with_tools)
+{
+    if (!response.is_object() || !response.contains("candidates") ||
+        !response["candidates"].is_array() || response["candidates"].empty() ||
+        !response["candidates"][0].is_object())
+        throw std::runtime_error("No candidate in response from completion.");
+    const auto& candidate = response["candidates"][0];
+    fastmcpp::Json parts = fastmcpp::Json::array();
+    if (candidate.contains("content") && candidate["content"].is_object() &&
+        candidate["content"].contains("parts") && candidate["content"]["parts"].is_array())
+        parts = candidate["content"]["parts"];
+    const std::string finish = candidate.value("finishReason", "");
+
+    if (!with_tools)
+    {
+        std::string text;
+        bool any_text = false;
+        bool all_thoughts = !parts.empty();
+        for (const auto& part : parts)
+        {
+            const bool thought = part.value("thought", false);
+            all_thoughts = all_thoughts && thought;
+            if (!thought && part.contains("text") && part["text"].is_string())
+            {
+                text += part["text"].get<std::string>();
+                any_text = true;
+            }
+        }
+        if (!any_text || text.empty())
+            throw std::runtime_error(
+                all_thoughts
+                    ? "Model returned only thinking/reasoning content with no response text."
+                    : "No content in response (finish_reason=" + finish + ")");
+        return fastmcpp::Json{{"role", "assistant"},
+                              {"model", model},
+                              {"stopReason", google_stop_reason(candidate)},
+                              {"content", {{"type", "text"}, {"text", text}}}};
+    }
+
+    fastmcpp::Json content = fastmcpp::Json::array();
+    bool has_calls = false;
+    for (const auto& part : parts)
+    {
+        if (part.contains("text") && part["text"].is_string() &&
+            !part["text"].get<std::string>().empty() && !part.value("thought", false))
+            content.push_back({{"type", "text"}, {"text", part["text"]}});
+        else if (part.contains("functionCall") && part["functionCall"].is_object())
+        {
+            has_calls = true;
+            const auto& call = part["functionCall"];
+            std::string name = call.value("name", "");
+            if (name.empty())
+                name = "unknown";
+            content.push_back({{"type", "tool_use"},
+                               {"id", name + "_" + random_hex8()},
+                               {"name", name},
+                               {"input", call.contains("args") && call["args"].is_object()
+                                             ? call["args"]
+                                             : fastmcpp::Json::object()}});
+        }
+    }
+    if (content.empty())
+        throw std::runtime_error("No content in response from completion (finish_reason=" +
+                                 (finish.empty() ? std::string("unknown") : finish) + ")");
+    return fastmcpp::Json{
+        {"role", "assistant"},
+        {"model", model},
+        {"stopReason", has_calls ? std::string("toolUse") : google_stop_reason(candidate)},
+        {"content", content}};
+}
+
 } // namespace
+
+std::function<fastmcpp::Json(const fastmcpp::Json&)>
+create_google_genai_sampling_callback(GoogleGenaiOptions options)
+{
+#ifndef FASTMCPP_HAS_CURL
+    (void)options;
+    return [](const fastmcpp::Json&) -> fastmcpp::Json
+    {
+        throw std::runtime_error(
+            "fastmcpp built without libcurl; Google GenAI sampling handler unavailable");
+    };
+#else
+    return [options = std::move(options)](const fastmcpp::Json& params) -> fastmcpp::Json
+    {
+        GoogleGenaiOptions opts = options;
+        if (!opts.api_key)
+            opts.api_key = get_env(opts.api_key_env);
+        if (!opts.api_key)
+            opts.api_key = get_env("GOOGLE_API_KEY");
+
+        const std::string model = google_model(params, opts.default_model);
+        const std::string url = join_url(opts.base_url, "/" + opts.api_version + "/models/" +
+                                                            model + ":generateContent");
+        const fastmcpp::Json request = build_google_request(params, opts);
+
+        std::vector<std::string> headers;
+        headers.push_back("Content-Type: application/json");
+        if (opts.api_key && !opts.api_key->empty())
+            headers.push_back("x-goog-api-key: " + *opts.api_key);
+
+        CurlResponse r = curl_post_json(url, headers, request.dump(), opts.timeout_ms);
+        if (r.status_code >= 400)
+            throw std::runtime_error("Google GenAI request failed HTTP " +
+                                     std::to_string(r.status_code) + ": " + r.body);
+        const bool with_tools =
+            params.contains("tools") && params["tools"].is_array() && !params["tools"].empty();
+        return google_result(fastmcpp::Json::parse(r.body), model, with_tools);
+    };
+#endif
+}
 
 std::function<fastmcpp::Json(const fastmcpp::Json&)>
 create_openai_compatible_sampling_callback(OpenAICompatibleOptions options)
@@ -759,6 +1127,18 @@ fastmcpp::Json build_openai_messages_for_test(const fastmcpp::Json& params)
 fastmcpp::Json build_anthropic_messages_for_test(const fastmcpp::Json& params)
 {
     return build_anthropic_messages(params);
+}
+
+fastmcpp::Json build_google_genai_request_for_test(const fastmcpp::Json& params,
+                                                   const GoogleGenaiOptions& options)
+{
+    return build_google_request(params, options);
+}
+
+fastmcpp::Json google_genai_result_for_test(const fastmcpp::Json& response,
+                                            const std::string& model, bool with_tools)
+{
+    return google_result(response, model, with_tools);
 }
 } // namespace detail
 

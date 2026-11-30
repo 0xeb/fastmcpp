@@ -245,10 +245,31 @@ HttpResponse CurlTransport::post(const std::string& url, const std::string& path
     return send("POST", url, path, headers, body);
 }
 
+HttpResponse CurlTransport::get(const std::string& url, const std::string& path,
+                                const std::unordered_map<std::string, std::string>& headers)
+{
+    return send("GET", url, path, headers, std::string());
+}
+
 void CurlTransport::post_stream(const std::string& url, const std::string& path,
                                 const std::unordered_map<std::string, std::string>& headers,
                                 const std::string& body, const StreamSink& sink,
                                 StreamCancel& cancel)
+{
+    stream("POST", url, path, headers, body, sink, cancel);
+}
+
+void CurlTransport::get_stream(const std::string& url, const std::string& path,
+                               const std::unordered_map<std::string, std::string>& headers,
+                               const StreamSink& sink, StreamCancel& cancel)
+{
+    stream("GET", url, path, headers, std::string(), sink, cancel);
+}
+
+void CurlTransport::stream(const std::string& method, const std::string& url,
+                           const std::string& path,
+                           const std::unordered_map<std::string, std::string>& headers,
+                           const std::string& body, const StreamSink& sink, StreamCancel& cancel)
 {
     EasyHandle easy;
     CURL* curl = easy.get();
@@ -265,9 +286,14 @@ void CurlTransport::post_stream(const std::string& url, const std::string& path,
 
     curl_easy_setopt(curl, CURLOPT_URL, target.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, header_list.get());
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    if (method == "POST")
+    {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    }
+    else
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stream_body);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, stream_header);

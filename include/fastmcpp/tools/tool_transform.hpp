@@ -291,8 +291,16 @@ create_transformed_tool(const Tool& parent, std::optional<std::string> new_name 
 
     // Create new tool with transformed schema
     Tool tool(tool_name, transform_result.schema, parent.output_schema(), forwarding_fn,
-              parent.title(), tool_desc, parent.icons(), {}, parent.task_support());
+              parent.title(), tool_desc, parent.icons(), {}, parent.task_support(), parent.app(),
+              parent.version());
     tool.set_timeout(parent.timeout());
+    tool.set_sequential(parent.sequential());
+    tool.set_tags(parent.tags());
+    tool.set_auth(parent.auth());
+    if (parent.annotations())
+        tool.set_annotations(*parent.annotations());
+    if (parent.meta())
+        tool.set_meta(*parent.meta());
     return tool;
 }
 

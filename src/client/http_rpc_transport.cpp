@@ -8,7 +8,9 @@
 #include "sse_stream.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <iterator>
+#include <thread>
 #include <utility>
 
 namespace fastmcpp::client
@@ -356,13 +358,27 @@ fastmcpp::Json HttpRpcTransport::exchange(const fastmcpp::Json& rpc, bool expect
     fastmcpp::Json rpc_response;
     if (content_type.find("text/event-stream") != std::string::npos)
     {
-        const auto messages = detail::parse_sse_messages(response.body);
-        if (messages.empty())
+        const fastmcpp::Json request_id = rpc.contains("id") ? rpc.at("id") : fastmcpp::Json();
+        auto sse = detail::parse_sse_body(response.body);
+        auto answered = [&request_id](const std::vector<fastmcpp::Json>& messages)
+        {
+            for (const auto& m : messages)
+                if ((m.contains("result") || m.contains("error")) &&
+                    (request_id.is_null() || !m.contains("id") || m["id"] == request_id))
+                    return true;
+            return false;
+        };
+        // A stream that ended before the reply and named an event id is resumed.
+        if (!answered(sse.messages) && !sse.last_event_id.empty())
+        {
+            auto more = resume_stream(full_url, path, sse.last_event_id, sse.retry_ms, request_id);
+            sse.messages.insert(sse.messages.end(), more.begin(), more.end());
+        }
+        if (sse.messages.empty())
             throw fastmcpp::TransportError(
                 "HttpRpcTransport: SSE response carried no JSON-RPC message");
 
-        rpc_response =
-            select_response(messages, rpc.contains("id") ? rpc.at("id") : fastmcpp::Json());
+        rpc_response = select_response(sse.messages, request_id);
     }
     else
     {
@@ -398,6 +414,123 @@ fastmcpp::Json HttpRpcTransport::exchange(const fastmcpp::Json& rpc, bool expect
         return rpc_response.at("result");
 
     return fastmcpp::Json::object();
+}
+
+HttpResponse HttpRpcTransport::get(const std::string&, const std::string&,
+                                   const std::unordered_map<std::string, std::string>&)
+{
+    throw fastmcpp::TransportError("HttpRpcTransport: this transport cannot resume a stream");
+}
+
+void HttpRpcTransport::get_stream(const std::string& url, const std::string& path,
+                                  const std::unordered_map<std::string, std::string>& headers,
+                                  const StreamSink& sink, StreamCancel& cancel)
+{
+    HttpResponse response = get(url, path, headers);
+    if (cancel.cancelled())
+        return;
+    if (sink.on_head && !sink.on_head(response.status, response.headers))
+        return;
+    if (sink.on_body && !response.body.empty())
+        sink.on_body(response.body.data(), response.body.size());
+}
+
+std::vector<fastmcpp::Json> HttpRpcTransport::resume_stream(const std::string& url,
+                                                            const std::string& path,
+                                                            std::string last_event_id, int retry_ms,
+                                                            const fastmcpp::Json& request_id)
+{
+    constexpr int kMaxAttempts = 2;
+    constexpr int kDefaultDelayMs = 1000;
+    std::vector<fastmcpp::Json> collected;
+    int attempt = 0;
+    while (attempt < kMaxAttempts)
+    {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(retry_ms >= 0 ? retry_ms : kDefaultDelayMs));
+        auto headers = build_headers({"GET", url + path, path, std::string()});
+        headers["Accept"] = "text/event-stream";
+        headers["Last-Event-ID"] = last_event_id;
+
+        // Read until the reply arrives: a server may keep a resumed stream
+        // open after it.
+        bool usable = false;
+        bool answered = false;
+        std::string newest = last_event_id;
+        detail::SseEventStream framer;
+        framer.set_emit_id_only(true);
+        auto on_event = [&](const detail::SseEvent& event)
+        {
+            if (event.has_id && !event.id.empty())
+                newest = event.id;
+            if (event.retry >= 0)
+                retry_ms = event.retry;
+            if (event.data.empty())
+                return;
+            fastmcpp::Json message;
+            try
+            {
+                message = fastmcpp::util::json::parse(event.data);
+            }
+            catch (...)
+            {
+                return;
+            }
+            if ((message.contains("result") || message.contains("error")) &&
+                (request_id.is_null() || !message.contains("id") || message["id"] == request_id))
+                answered = true;
+            collected.push_back(std::move(message));
+        };
+        StreamSink sink;
+        sink.on_head = [&](int status, const std::multimap<std::string, std::string>& h)
+        {
+            std::string content_type;
+            for (const auto& [k, v] : h)
+            {
+                std::string lower = k;
+                for (auto& c : lower)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (lower == "content-type")
+                    content_type = v;
+            }
+            usable = status >= 200 && status < 300 &&
+                     content_type.find("text/event-stream") != std::string::npos;
+            return usable;
+        };
+        sink.on_body = [&](const char* data, size_t len)
+        {
+            framer.feed(data, len, on_event);
+            return !answered;
+        };
+        StreamCancel cancel;
+        try
+        {
+            get_stream(url, path, headers, sink, cancel);
+            if (!answered)
+                framer.flush(on_event);
+        }
+        catch (const fastmcpp::TransportError&)
+        {
+            ++attempt;
+            continue;
+        }
+        if (!usable)
+        {
+            ++attempt;
+            continue;
+        }
+        if (answered)
+            return collected;
+        // The stream ended again: resume from the newest id, with a fresh budget.
+        if (newest != last_event_id)
+        {
+            last_event_id = newest;
+            attempt = 0;
+        }
+        else
+            ++attempt;
+    }
+    return collected;
 }
 
 void HttpRpcTransport::post_stream(const std::string& url, const std::string& path,

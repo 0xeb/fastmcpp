@@ -64,6 +64,18 @@ class Provider
         visibility_->disable(keys);
     }
 
+    /// Enable the components @p filter matches (later rules override earlier
+    /// ones). With @p only, everything else is disabled.
+    void enable(const transforms::ComponentFilter& filter, bool only = false)
+    {
+        visibility_->enable(filter, only);
+    }
+
+    void disable(const transforms::ComponentFilter& filter)
+    {
+        visibility_->disable(filter);
+    }
+
     void reset_visibility()
     {
         visibility_->reset();
