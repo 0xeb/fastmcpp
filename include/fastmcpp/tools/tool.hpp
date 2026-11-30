@@ -2,6 +2,7 @@
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/server/auth_context.hpp"
 #include "fastmcpp/server/authorization.hpp"
+#include "fastmcpp/server/request_notifications.hpp"
 #include "fastmcpp/types.hpp"
 #include "fastmcpp/util/json_schema.hpp"
 
@@ -104,9 +105,11 @@ class Tool
 
         std::thread worker(
             [promise = std::move(promise), input, fn = fn_,
-             token = server::current_access_token_handle()]() mutable
+             token = server::current_access_token_handle(),
+             notifier = server::current_request_notifier()]() mutable
             {
                 server::AccessTokenScope scope(token);
+                server::RequestNotifierScope notifier_scope(notifier);
                 try
                 {
                     promise.set_value(fn(input));

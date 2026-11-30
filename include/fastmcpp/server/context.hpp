@@ -2,6 +2,7 @@
 #include "fastmcpp/prompts/prompt.hpp"
 #include "fastmcpp/resources/resource.hpp"
 #include "fastmcpp/server/elicitation.hpp"
+#include "fastmcpp/server/request_notifications.hpp"
 #include "fastmcpp/server/session.hpp"
 #include "fastmcpp/types.hpp"
 
@@ -152,6 +153,29 @@ inline std::string to_string(LogLevel level)
     default:
         return "UNKNOWN";
     }
+}
+
+/// Build a LogCallback that sends each Context log message to the client as
+/// `notifications/message`: `level` in lower case, `logger`, and `data`
+/// `{"msg": message, "extra": null}`. It rides the response stream of the
+/// request being served (on the 2026-07-28 era only at the level the request
+/// opted in to), else goes over @p session.
+inline std::function<void(LogLevel, const std::string&, const std::string&)>
+make_log_callback(std::shared_ptr<ServerSession> session = nullptr)
+{
+    return [session](LogLevel level, const std::string& message, const std::string& logger)
+    {
+        std::string name = to_string(level);
+        for (auto& c : name)
+            c = static_cast<char>(c - 'A' + 'a');
+        fastmcpp::Json params = {{"level", name}, {"data", {{"msg", message}, {"extra", nullptr}}}};
+        params["logger"] = logger.empty() ? fastmcpp::Json() : fastmcpp::Json(logger);
+        if (send_request_notification(fastmcpp::Json{
+                {"jsonrpc", "2.0"}, {"method", "notifications/message"}, {"params", params}}))
+            return;
+        if (session)
+            session->send_notification("notifications/message", params);
+    };
 }
 
 inline std::string to_string(TransportType transport)

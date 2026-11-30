@@ -47,7 +47,8 @@ class HttpRpcTransport : public ITransport,
                          public ISessionTransport,
                          public IProtocolVersionTransport,
                          public IModernEraTransport,
-                         public IStreamingTransport
+                         public IStreamingTransport,
+                         public INotificationTransport
 {
   public:
     /// Receives a streamed response: @p on_head once with the status and
@@ -107,7 +108,7 @@ class HttpRpcTransport : public ITransport,
     void set_modern_routing(bool enabled) override;
 
     /// Callback for server-initiated notifications arriving on a streamed reply.
-    void set_notification_callback(std::function<void(const fastmcpp::Json&)> callback);
+    void set_notification_callback(std::function<void(const fastmcpp::Json&)> callback) override;
 
     /// Send a request whose response is a message stream (`subscriptions/listen`),
     /// handing each message to @p on_message as it arrives.

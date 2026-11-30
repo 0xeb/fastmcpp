@@ -3,6 +3,7 @@
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/mcp/dual_era.hpp"
 #include "fastmcpp/protocol.hpp"
+#include "fastmcpp/server/request_notifications.hpp"
 #include "fastmcpp/server/subscriptions.hpp"
 #include "fastmcpp/telemetry.hpp"
 #include "fastmcpp/util/json.hpp"
@@ -94,6 +95,13 @@ fastmcpp::Json StdioServerWrapper::dispatch(const fastmcpp::Json& request)
     // Frames that arrive before the first request do not decide the era.
     if (era_ == 0 && is_request)
         era_ = (method != "initialize" && mcp::has_modern_envelope(params)) ? 2 : 1;
+
+    // Notifications a request sends go out on stdout ahead of its reply.
+    auto notifier = std::make_shared<RequestNotifier>();
+    notifier->send = [this](const fastmcpp::Json& n) { write_line(n.dump()); };
+    if (era_ == 2)
+        notifier->min_log_level = requested_log_level(params);
+    RequestNotifierScope notifier_scope(notifier);
 
     mcp::DualEraHandler dual(handler_);
     if (era_ != 2)

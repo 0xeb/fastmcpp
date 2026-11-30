@@ -65,27 +65,14 @@ class RegexSearchTransform : public BaseSearchTransform
     }
 
   protected:
-    tools::Tool make_search_tool() const override
+    SearchToolSpec search_tool_spec() const override
     {
-        Json input_schema = {
-            {"type", "object"},
-            {"properties",
-             Json{{"pattern", Json{{"type", "string"},
-                                   {"description",
-                                    "Case-insensitive regex pattern for tool names, descriptions, "
-                                    "and parameters, up to 1000 characters; lookarounds and "
-                                    "backreferences are not supported"}}}}},
-            {"required", Json::array({"pattern"})}};
-
-        tools::Tool::Fn fn = [](const Json& /*args*/) -> Json
-        {
-            return Json{{"content",
-                         Json::array({Json{{"type", "text"},
-                                           {"text", "Search tool: use with pattern argument"}}})}};
-        };
-
-        return tools::Tool(search_tool_name(), std::move(input_schema), Json::object(),
-                           std::move(fn));
+        return {"pattern",
+                "Case-insensitive regex pattern for tool names, descriptions, and parameters, up "
+                "to 1000 characters; lookarounds and backreferences are not supported",
+                "Search for tools matching a regex pattern.\n\nReturns matching tool definitions "
+                "in the same format as list_tools.\nInvalid, unsupported, or overlong patterns "
+                "return an empty list."};
     }
 };
 

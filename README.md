@@ -14,7 +14,7 @@
 fastmcpp is a C++ port of [fastmcp](https://github.com/PrefectHQ/fastmcp): MCP servers and clients
 with tools, resources, prompts, providers and middleware, over STDIO, HTTP/SSE and Streamable HTTP.
 
-**Version:** 4.2.6.9. The first three numbers are the fastmcp release it matches; the fourth is a
+**Version:** 4.2.6.10. The first three numbers are the fastmcp release it matches; the fourth is a
 fastmcpp-only fix on top.
 
 ## Features
@@ -24,9 +24,13 @@ fastmcpp-only fix on top.
 - Transports: STDIO, HTTP/SSE, Streamable HTTP. HTTPS clients through WinHTTP (Windows) or libcurl
   (any platform).
 - `FastMCP` application: tools, resources, resource templates, prompts, mounting, providers
-  (local, filesystem, OpenAPI, skills, proxy) and transforms (namespace, visibility, tool
-  transform, version filter, search, prompts/resources as tools).
-- Middleware: logging, timing, caching, rate limiting, error handling, ping, response limiting.
+  (local, filesystem, OpenAPI, skills, proxy with Skills forwarding) and transforms (namespace,
+  visibility, tool transform, version filter, BM25 / regex / Jev search, prompts/resources as
+  tools), on a provider or the whole server. `BulkToolCaller` batches tool calls.
+- Middleware: logging (plain and structured), timing (per operation), caching, rate limiting
+  (token bucket and sliding window), retries, error handling, ping, response limiting, usage
+  metrics. Clients receive server log messages and notifications (`set_log_handler`,
+  `MessageHandler`).
 - Elicitation, sampling, progress, completions, `subscriptions/listen`, background tasks,
   extensions and skills.
 - Client auth: bearer token, OAuth (discovery, dynamic registration, PKCE, refresh), client
@@ -133,6 +137,19 @@ auto proxy = fastmcpp::create_proxy("http://backend:8080/mcp");
 proxy.local_tools().register_tool(my_tool); // local components win over remote ones
 fastmcpp::server::SseServerWrapper server(fastmcpp::mcp::make_mcp_handler(proxy), "127.0.0.1", 8080);
 server.start();
+```
+
+To combine remote servers with local components, add a `ProxyProvider`; with `skills` set, the
+backend's skills are listed and served through the gateway too:
+
+```cpp
+fastmcpp::providers::ProxyProvider::Options options;
+options.skills = true;
+app.add_provider(std::make_shared<fastmcpp::providers::ProxyProvider>(
+    [] { return fastmcpp::client::Client(
+             std::make_unique<fastmcpp::client::StreamableHttpTransport>("http://backend:8080/mcp")); },
+    options));
+app.add_transform(std::make_shared<fastmcpp::providers::transforms::search::BM25SearchTransform>());
 ```
 
 ### Client auth

@@ -2680,6 +2680,11 @@ with_middleware(const FastMCP& app, std::function<fastmcpp::Json(const fastmcpp:
                 return jsonrpc_error(message.contains("id") ? message.at("id") : fastmcpp::Json(),
                                      kJsonRpcInternalError, e.what());
             }
+            catch (const fastmcpp::McpError& e)
+            {
+                return mcp_error_response(
+                    message.contains("id") ? message.at("id") : fastmcpp::Json(), e);
+            }
         }
 
         // A tool failure reaches the middleware as its exception (ValidationError,
@@ -2845,8 +2850,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
 
                     bool has_output_schema = false;
                     bool wrap_result = false;
-                    const auto listing = app.list_all_tools_info();
-                    if (const auto* tool_info = apps::find_listed_tool(listing, name))
+                    const auto found_tool = app.find_tool_info(name);
+                    if (const auto* tool_info = found_tool ? &*found_tool : nullptr)
                     {
                         has_output_schema =
                             tool_info->outputSchema &&
@@ -4111,8 +4116,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
 
                 bool has_output_schema = false;
                 bool wrap_result = false;
-                const auto listing = app.list_all_tools_info();
-                if (const auto* tool_info = apps::find_listed_tool(listing, name))
+                const auto found_tool = app.find_tool_info(name);
+                if (const auto* tool_info = found_tool ? &*found_tool : nullptr)
                 {
                     has_output_schema =
                         tool_info->outputSchema &&

@@ -4,6 +4,7 @@
 /// @details Provides a full MCP client API.
 ///          Supports tool invocation, resource access, prompt retrieval, and more.
 
+#include "fastmcpp/client/messages.hpp"
 #include "fastmcpp/client/response_cache.hpp"
 #include "fastmcpp/client/subscription.hpp"
 #include "fastmcpp/client/types.hpp"
@@ -206,6 +207,16 @@ class ISessionTransport
     virtual ~ISessionTransport() = default;
     virtual std::string session_id() const = 0;
     virtual bool has_session() const = 0;
+};
+
+/// Optional transport interface: transports that hand on the notifications a
+/// server sends (log messages, progress, list changes) as they arrive.
+class INotificationTransport
+{
+  public:
+    virtual ~INotificationTransport() = default;
+    /// @p callback receives each server notification as a JSON-RPC message.
+    virtual void set_notification_callback(std::function<void(const fastmcpp::Json&)> callback) = 0;
 };
 
 /// Optional transport interface: transports that can carry a request whose
@@ -1335,6 +1346,13 @@ class Client
     /// Handle server notifications that target client callbacks (sampling/elicitation/roots)
     fastmcpp::Json handle_notification(const std::string& method, const fastmcpp::Json& params)
     {
+        if (method.rfind("notifications/", 0) == 0)
+        {
+            deliver_notification(
+                callbacks_,
+                fastmcpp::Json{{"jsonrpc", "2.0"}, {"method", method}, {"params", params}});
+            return fastmcpp::Json::object();
+        }
         if (method == "sampling/request")
         {
             auto cb = get_sampling_callback();
@@ -1382,6 +1400,27 @@ class Client
     void set_elicitation_callback(const std::function<fastmcpp::Json(const fastmcpp::Json&)>& cb)
     {
         set_elicitation_callback_impl(cb);
+    }
+
+    /// Receive the server's `notifications/message` log messages. Without a
+    /// handler they go to default_log_handler(). Delivered by transports that
+    /// carry notifications (stdio, SSE, Streamable HTTP) and by the
+    /// notifications a call's response carries.
+    void set_log_handler(LogHandler handler)
+    {
+        if (!callbacks_)
+            callbacks_ = std::make_shared<CallbackState>();
+        std::lock_guard<std::mutex> lock(callbacks_->mutex);
+        callbacks_->log_handler = std::move(handler);
+    }
+
+    /// Receive every notification the server sends.
+    void set_message_handler(std::shared_ptr<MessageHandler> handler)
+    {
+        if (!callbacks_)
+            callbacks_ = std::make_shared<CallbackState>();
+        std::lock_guard<std::mutex> lock(callbacks_->mutex);
+        callbacks_->message_handler = std::move(handler);
     }
 
     /// Cap on multi-round-trip (`InputRequiredResult`) retry rounds for
@@ -1545,9 +1584,25 @@ class Client
                 caps["extensions"][identifier] = settings;
         }
         out["_meta"]["io.modelcontextprotocol/clientCapabilities"] = std::move(caps);
+        // Log delivery is a per-request opt-in on this era; ask for every
+        // level and let the server filter, unless the caller chose one.
+        if (!out["_meta"].contains("io.modelcontextprotocol/logLevel"))
+            out["_meta"]["io.modelcontextprotocol/logLevel"] = log_level_;
         return out;
     }
 
+  public:
+    /// Lowest `notifications/message` level requested on the 2026-07-28 era,
+    /// where each request opts in (default "debug": everything).
+    void set_log_level(std::string level)
+    {
+        log_level_ = std::move(level);
+    }
+
+  private:
+    std::string log_level_{"debug"};
+
+  private:
     void enable_modern_routing(const std::string& version)
     {
         if (auto* versioned = dynamic_cast<IProtocolVersionTransport*>(transport_.get()))
@@ -1624,7 +1679,36 @@ class Client
         std::function<fastmcpp::Json()> roots_callback;
         std::function<fastmcpp::Json(const fastmcpp::Json&)> sampling_callback;
         std::function<fastmcpp::Json(const fastmcpp::Json&)> elicitation_callback;
+        LogHandler log_handler;
+        std::shared_ptr<MessageHandler> message_handler;
     };
+
+    /// Hand a server notification to the log and message handlers.
+    static void deliver_notification(const std::shared_ptr<CallbackState>& state,
+                                     const fastmcpp::Json& notification)
+    {
+        if (!state)
+            return;
+        LogHandler log_handler;
+        std::shared_ptr<MessageHandler> message_handler;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            log_handler = state->log_handler;
+            message_handler = state->message_handler;
+        }
+        if (notification.value("method", std::string()) == "notifications/message")
+        {
+            const auto params =
+                notification.contains("params") && notification["params"].is_object()
+                    ? notification["params"]
+                    : fastmcpp::Json::object();
+            if (!log_handler)
+                log_handler = default_log_handler();
+            log_handler(LogMessage::from_params(params));
+        }
+        if (message_handler)
+            message_handler->dispatch_notification(notification);
+    }
 
     std::shared_ptr<CallbackState> callbacks_;
     std::unordered_map<std::string, fastmcpp::Json> tool_output_schemas_;
@@ -1984,6 +2068,13 @@ class Client
     {
         if (!transport_ || !callbacks_)
             return;
+        if (auto* notifying = dynamic_cast<INotificationTransport*>(transport_.get()))
+        {
+            std::weak_ptr<CallbackState> weak = callbacks_;
+            notifying->set_notification_callback(
+                [weak](const fastmcpp::Json& notification)
+                { deliver_notification(weak.lock(), notification); });
+        }
         if (auto* req_transport = dynamic_cast<IServerRequestTransport*>(transport_.get()))
         {
             std::weak_ptr<CallbackState> weak = callbacks_;

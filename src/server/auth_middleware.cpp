@@ -243,8 +243,14 @@ Json AuthMiddleware::on_list_resources(const MiddlewareContext& ctx, CallNext ca
 
 Json AuthMiddleware::on_read_resource(const MiddlewareContext& ctx, CallNext call_next)
 {
+    check_resource_access(ctx);
+    return call_next(ctx);
+}
+
+void AuthMiddleware::check_resource_access(const MiddlewareContext& ctx)
+{
     if (component_auth_skipped())
-        return call_next(ctx);
+        return;
     const std::string uri = ctx.resource_uri.value_or(params_of(ctx).value("uri", ""));
     const std::string what = "resource '" + uri + "'";
     if (!ctx.server)
@@ -254,7 +260,6 @@ Json AuthMiddleware::on_read_resource(const MiddlewareContext& ctx, CallNext cal
         throw AuthorizationError("Authorization failed for " + what +
                                  ": not found or not authorized");
     authorize(ctx, *component, what);
-    return call_next(ctx);
 }
 
 Json AuthMiddleware::on_list_prompts(const MiddlewareContext& ctx, CallNext call_next)

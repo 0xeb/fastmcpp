@@ -275,24 +275,11 @@ class BM25SearchTransform : public BaseSearchTransform
     }
 
   protected:
-    tools::Tool make_search_tool() const override
+    SearchToolSpec search_tool_spec() const override
     {
-        Json input_schema = {
-            {"type", "object"},
-            {"properties",
-             Json{{"query", Json{{"type", "string"},
-                                 {"description", "Natural language query to search for tools"}}}}},
-            {"required", Json::array({"query"})}};
-
-        tools::Tool::Fn fn = [](const Json& /*args*/) -> Json
-        {
-            return Json{
-                {"content", Json::array({Json{{"type", "text"},
-                                              {"text", "Search tool: use with query argument"}}})}};
-        };
-
-        return tools::Tool(search_tool_name(), std::move(input_schema), Json::object(),
-                           std::move(fn));
+        return {"query", "Natural language query to search for tools",
+                "Search for tools using natural language.\n\nReturns matching tool definitions "
+                "ranked by relevance,\nin the same format as list_tools."};
     }
 
   private:

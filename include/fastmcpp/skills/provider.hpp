@@ -40,6 +40,11 @@ class SkillSource
                                                     const std::string& uri) const = 0;
     /// Skill URIs before validation, preserving duplicates across sources.
     virtual std::vector<std::string> skill_uris(const std::optional<std::string>& uri) const = 0;
+    /// Whether discovery should consult this source at all.
+    virtual bool offers_skills() const
+    {
+        return true;
+    }
 };
 
 /// Serve skills from their manifests and read each file only when a client

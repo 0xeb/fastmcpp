@@ -26,6 +26,8 @@ class AuthMiddleware : public Middleware
         return checks_;
     }
 
+    void check_resource_access(const MiddlewareContext& ctx) override;
+
   protected:
     Json on_request(const MiddlewareContext& ctx, CallNext call_next) override;
     Json on_list_tools(const MiddlewareContext& ctx, CallNext call_next) override;

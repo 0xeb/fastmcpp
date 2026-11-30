@@ -3,6 +3,7 @@
 #include "fastmcpp/client/types.hpp"
 #include "fastmcpp/custom_route.hpp"
 #include "fastmcpp/prompts/manager.hpp"
+#include "fastmcpp/providers/provider.hpp"
 #include "fastmcpp/proxy.hpp"
 #include "fastmcpp/resources/manager.hpp"
 #include "fastmcpp/server/completions.hpp"
@@ -164,6 +165,14 @@ class FastMCP
             std::optional<std::vector<Icon>> icons,
             std::initializer_list<std::shared_ptr<providers::Provider>> providers,
             int list_page_size = 0, bool dereference_schemas = true);
+
+    /// A server named @p name whose components come from an OpenAPI
+    /// specification (an OpenAPIProvider over @p openapi_spec).
+    static std::unique_ptr<FastMCP> from_openapi(Json openapi_spec,
+                                                 std::optional<std::string> base_url = std::nullopt,
+                                                 std::string name = "OpenAPI Server",
+                                                 bool validate_output = true,
+                                                 std::map<std::string, std::string> mcp_names = {});
 
     // Metadata accessors
     const std::string& name() const
@@ -352,6 +361,16 @@ class FastMCP
     std::vector<CustomRoute> all_custom_routes() const;
 
     void add_provider(std::shared_ptr<providers::Provider> provider);
+
+    /// Add a server-level transform, applied to the tools of every provider,
+    /// local registration and mount after they are aggregated (first added is
+    /// innermost). Tools a transform hides stay callable by name unless the
+    /// transform itself refuses them.
+    void add_transform(std::shared_ptr<providers::transforms::Transform> transform);
+    const std::vector<std::shared_ptr<providers::transforms::Transform>>& transforms() const
+    {
+        return transforms_;
+    }
     const std::vector<std::shared_ptr<providers::Provider>>& providers() const
     {
         return providers_;
@@ -373,6 +392,10 @@ class FastMCP
 
     /// True when at least one middleware is registered.
     bool has_middleware() const;
+
+    /// Whether the current caller may read @p uri, per every middleware's
+    /// check_resource_access(), without reading it.
+    bool may_read_resource(const std::string& uri) const;
 
     // =========================================================================
     // Extensions (SEP-2133)
@@ -532,6 +555,10 @@ class FastMCP
     /// the same name hides.
     std::vector<client::ToolInfo> list_all_tools_info(bool include_shadowed) const;
 
+    /// The listed tool @p name (or hashed address), or one a server-level
+    /// transform leaves unlisted but callable.
+    std::optional<client::ToolInfo> find_tool_info(const std::string& name) const;
+
     /// List all resources including from mounted apps
     std::vector<resources::Resource> list_all_resources() const;
 
@@ -569,6 +596,15 @@ class FastMCP
     resources::ResourceManager resources_;
     prompts::PromptManager prompts_;
     std::vector<std::shared_ptr<providers::Provider>> providers_;
+    std::vector<std::shared_ptr<providers::transforms::Transform>> transforms_;
+    /// The aggregated tools as components the server-level transforms work on.
+    std::vector<tools::Tool> aggregated_tools() const;
+    /// The tools after the first @p count server-level transforms.
+    std::vector<tools::Tool> tools_through(std::size_t count) const;
+    std::optional<tools::Tool> transformed_tool(const std::string& name) const;
+    Json invoke_aggregated_tool(const std::string& name, const Json& args,
+                                bool enforce_timeout) const;
+    std::vector<client::ToolInfo> list_aggregated_tools_info(bool include_shadowed) const;
     std::shared_ptr<server::MiddlewarePipeline> middleware_;
     std::vector<MountedApp> mounted_;
     std::vector<ProxyMountedApp> proxy_mounted_;

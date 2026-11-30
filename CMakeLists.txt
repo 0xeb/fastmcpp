@@ -4,7 +4,7 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
 endif()
 # major.minor.patch = upstream fastmcp parity level; optional 4th = local revision.
-project(fastmcpp VERSION 4.2.6.9 LANGUAGES CXX)
+project(fastmcpp VERSION 4.2.6.10 LANGUAGES CXX)
 
 # Empty for a 3-component version, which would expand to FASTMCPP_VERSION_TWEAK=.
 if(NOT DEFINED PROJECT_VERSION_TWEAK OR PROJECT_VERSION_TWEAK STREQUAL "")
@@ -59,6 +59,9 @@ add_library(fastmcpp_core STATIC
     src/providers/transforms/version_filter.cpp
     src/providers/transforms/prompts_as_tools.cpp
     src/providers/transforms/resources_as_tools.cpp
+    src/providers/transforms/search.cpp
+    src/providers/transforms/jev_search.cpp
+    src/providers/proxy_provider.cpp
     src/providers/filesystem_provider.cpp
     src/providers/skills_provider.cpp
     src/providers/openapi_provider.cpp
@@ -94,6 +97,9 @@ add_library(fastmcpp_core STATIC
     src/server/security_middleware.cpp
     src/server/host_origin_guard.cpp
     src/server/response_limiting_middleware.cpp
+    src/server/observability_middleware.cpp
+    src/server/request_notifications.cpp
+    src/contrib/bulk_tool_caller.cpp
     src/server/ping_middleware.cpp
     src/server/sampling.cpp
     src/server/http_server.cpp
@@ -114,6 +120,7 @@ add_library(fastmcpp_core STATIC
     src/client/http_detail.cpp
     src/client/sse_stream.cpp
     src/client/http_rpc_transport.cpp
+    src/client/messages.cpp
     src/client/auth.cpp
     src/client/signed_jwt.cpp
     src/client/stores.cpp

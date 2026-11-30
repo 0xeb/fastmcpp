@@ -3,6 +3,7 @@
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/mcp/dual_era.hpp"
 #include "fastmcpp/protocol.hpp"
+#include "fastmcpp/server/request_notifications.hpp"
 #include "fastmcpp/server/subscriptions.hpp"
 #include "fastmcpp/telemetry.hpp"
 #include "fastmcpp/util/json.hpp"
@@ -68,6 +69,50 @@ void write_jsonrpc(httplib::Response& res, const Json& msg)
         status = mcp::http_status_for_error(msg["error"].value("code", 0), 200);
     res.status = status;
     res.set_content(msg.dump(), "application/json");
+}
+
+/// Collects the notifications a request sends while it is served.
+struct CollectedNotifications
+{
+    std::mutex mutex;
+    std::vector<Json> messages;
+
+    std::shared_ptr<RequestNotifier> notifier(std::optional<std::string> min_log_level)
+    {
+        auto n = std::make_shared<RequestNotifier>();
+        n->min_log_level = std::move(min_log_level);
+        n->send = [this](const Json& message)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            messages.push_back(message);
+        };
+        return n;
+    }
+
+    std::vector<Json> take()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return std::move(messages);
+    }
+};
+
+/// The reply as an event stream after the notifications sent while serving
+/// it, when there were any and the client accepts one; plain JSON otherwise.
+void write_reply(httplib::Response& res, const Json& reply, std::vector<Json> notifications,
+                 bool has_sse)
+{
+    if (notifications.empty() || !has_sse)
+    {
+        write_jsonrpc(res, reply);
+        return;
+    }
+    std::string body;
+    notifications.push_back(reply);
+    for (const auto& message : notifications)
+        body += "event: message\r\ndata: " + message.dump() + "\r\n\r\n";
+    res.status = 200;
+    res.set_header("Cache-Control", "no-cache, no-transform");
+    res.set_content(body, "text/event-stream");
 }
 
 } // namespace
@@ -206,8 +251,11 @@ void StreamableHttpServerWrapper::handle_modern_post(const httplib::Request& req
             param_headers.emplace_back(std::move(key), std::move(restored));
         }
     }
+    auto collected = std::make_shared<CollectedNotifications>();
     try
     {
+        RequestNotifierScope notifier_scope(
+            collected->notifier(requested_log_level(decoded.value("params", Json::object()))));
         reply = mcp::DualEraHandler(handler_, request_state_security_)
                     .enable_listen_streams()
                     .handle_modern(decoded, &headers, &param_headers);
@@ -244,7 +292,7 @@ void StreamableHttpServerWrapper::handle_modern_post(const httplib::Request& req
         serve_listen_stream(std::move(stream), req, res);
         return;
     }
-    write_jsonrpc(res, reply);
+    write_reply(res, reply, collected->take(), has_sse);
 }
 
 size_t StreamableHttpServerWrapper::max_listen_streams() const
@@ -661,15 +709,28 @@ bool StreamableHttpServerWrapper::start()
                 std::optional<std::string> negotiated;
                 if (req.has_header("MCP-Protocol-Version"))
                     negotiated = req.get_header_value("MCP-Protocol-Version");
-                auto response = mcp::DualEraHandler(handler_, request_state_security_)
-                                    .handle_handshake(message, negotiated);
+                CollectedNotifications collected;
+                Json response;
+                {
+                    RequestNotifierScope notifier_scope(collected.notifier(std::nullopt));
+                    response = mcp::DualEraHandler(handler_, request_state_security_)
+                                   .handle_handshake(message, negotiated);
+                }
 
                 // Set session ID header in response
                 res.set_header("Mcp-Session-Id", session_id);
 
-                // Return JSON response
-                res.set_content(response.dump(), "application/json");
-                res.status = 200;
+                auto notifications = collected.take();
+                if (!notifications.empty() && accept_types(req).second)
+                {
+                    write_reply(res, response, std::move(notifications), true);
+                    res.status = 200;
+                }
+                else
+                {
+                    res.set_content(response.dump(), "application/json");
+                    res.status = 200;
+                }
             }
             catch (const fastmcpp::NotFoundError& e)
             {

@@ -31,6 +31,13 @@ class Transform
   public:
     virtual ~Transform() = default;
 
+    /// Called when a provider adds this transform: @p tools_below lists the
+    /// provider's tools through the transforms added before this one.
+    virtual void on_attach(ListToolsNext tools_below)
+    {
+        (void)tools_below;
+    }
+
     virtual std::vector<tools::Tool> list_tools(const ListToolsNext& call_next) const
     {
         return call_next();

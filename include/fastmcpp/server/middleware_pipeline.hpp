@@ -68,6 +68,13 @@ class Middleware
   public:
     virtual ~Middleware() = default;
 
+    /// Authorize reading a resource without reading it: throw
+    /// AuthorizationError to deny. Reads and discovery (Skills) share it.
+    virtual void check_resource_access(const MiddlewareContext& ctx)
+    {
+        (void)ctx;
+    }
+
     /// Main entry point - wraps call_next with this middleware's logic
     virtual Json operator()(const MiddlewareContext& ctx, CallNext call_next)
     {

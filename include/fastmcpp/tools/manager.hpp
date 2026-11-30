@@ -4,6 +4,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace fastmcpp::tools
 {
@@ -11,8 +12,11 @@ namespace fastmcpp::tools
 class ToolManager
 {
   public:
+    /// Add @p t, or replace the tool of the same name in its place.
     void register_tool(const Tool& t)
     {
+        if (tools_.find(t.name()) == tools_.end())
+            order_.push_back(t.name());
         tools_[t.name()] = t;
     }
     const Tool& get(const std::string& name) const
@@ -35,13 +39,10 @@ class ToolManager
         return it->second.invoke(input, enforce_timeout);
     }
 
+    /// Tool names in registration order.
     std::vector<std::string> list_names() const
     {
-        std::vector<std::string> names;
-        names.reserve(tools_.size());
-        for (auto const& kv : tools_)
-            names.push_back(kv.first);
-        return names;
+        return order_;
     }
 
     fastmcpp::Json input_schema_for(const std::string& name) const
@@ -63,6 +64,7 @@ class ToolManager
 
   private:
     std::unordered_map<std::string, Tool> tools_;
+    std::vector<std::string> order_;
     bool report_tool_errors_{false};
 };
 

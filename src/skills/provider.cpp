@@ -742,7 +742,8 @@ std::vector<std::shared_ptr<const SkillsExtension::Source>> SkillsExtension::sou
     std::vector<std::shared_ptr<const Source>> out;
     auto add_direct = [&](const std::shared_ptr<providers::Provider>& provider)
     {
-        if (auto* source = dynamic_cast<const SkillSource*>(provider.get()))
+        auto* source = dynamic_cast<const SkillSource*>(provider.get());
+        if (source && source->offers_skills())
         {
             auto direct = std::make_shared<DirectSource>();
             direct->holder = provider;

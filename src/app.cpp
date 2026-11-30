@@ -5,6 +5,7 @@
 #include "fastmcpp/client/types.hpp"
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/mcp/handler.hpp"
+#include "fastmcpp/providers/openapi_provider.hpp"
 #include "fastmcpp/providers/provider.hpp"
 #include "fastmcpp/resources/template.hpp"
 #include "fastmcpp/server/extension.hpp"
@@ -81,6 +82,21 @@ FastMCP::FastMCP(std::string name, std::string version, std::optional<std::strin
               std::nullopt, std::vector<std::shared_ptr<providers::Provider>>(providers),
               list_page_size, dereference_schemas)
 {
+}
+
+std::unique_ptr<FastMCP> FastMCP::from_openapi(Json openapi_spec,
+                                               std::optional<std::string> base_url,
+                                               std::string name, bool validate_output,
+                                               std::map<std::string, std::string> mcp_names)
+{
+    providers::OpenAPIProvider::Options options;
+    options.validate_output = validate_output;
+    options.mcp_names = std::move(mcp_names);
+    auto provider = std::make_shared<providers::OpenAPIProvider>(
+        std::move(openapi_spec), std::move(base_url), std::move(options));
+    return std::make_unique<FastMCP>(std::move(name), fastmcpp::VERSION_STRING, std::nullopt,
+                                     std::nullopt, std::nullopt,
+                                     std::vector<std::shared_ptr<providers::Provider>>{provider});
 }
 
 namespace
@@ -683,6 +699,202 @@ void FastMCP::notify_resource_updated(const std::string& uri)
     subscription_node_->publish_local(server::ServerEvent::resource_updated(uri));
 }
 
+namespace
+{
+tools::Tool tool_from_info(const client::ToolInfo& info, tools::Tool::Fn fn)
+{
+    tools::Tool tool(info.name, info.inputSchema, info.outputSchema.value_or(Json()),
+                     std::move(fn));
+    if (info.title)
+        tool.set_title(*info.title);
+    if (info.description)
+        tool.set_description(*info.description);
+    if (info.icons)
+        tool.set_icons(*info.icons);
+    if (info.version)
+        tool.set_version(*info.version);
+    if (info.annotations)
+        tool.set_annotations(*info.annotations);
+    if (info.app)
+        tool.set_app(*info.app);
+    if (info.execution && info.execution->is_object())
+    {
+        if (info.execution->contains("taskSupport") && (*info.execution)["taskSupport"].is_string())
+            tool.set_task_support(
+                task_support_from_string((*info.execution)["taskSupport"].get<std::string>()));
+        if (info.execution->value("concurrency", std::string()) == "sequential")
+            tool.set_sequential(true);
+    }
+    if (info._meta && info._meta->is_object())
+    {
+        Json meta = *info._meta;
+        if (meta.contains("fastmcp") && meta["fastmcp"].is_object() &&
+            meta["fastmcp"].contains("tags") && meta["fastmcp"]["tags"].is_array())
+        {
+            std::vector<std::string> tags;
+            for (const auto& t : meta["fastmcp"]["tags"])
+                if (t.is_string())
+                    tags.push_back(t.get<std::string>());
+            tool.set_tags(std::move(tags));
+        }
+        tool.set_meta(std::move(meta));
+    }
+    return tool;
+}
+
+client::ToolInfo info_from_tool(const tools::Tool& tool)
+{
+    client::ToolInfo info;
+    info.name = tool.name();
+    info.version = tool.version();
+    info.title = tool.title();
+    info.description = tool.description();
+    info.inputSchema = tool.input_schema();
+    if (!tool.output_schema().is_null())
+        info.outputSchema = tool.output_schema();
+    if (tool.task_support() != TaskSupport::Forbidden || tool.sequential())
+    {
+        Json execution = Json::object();
+        if (tool.task_support() != TaskSupport::Forbidden)
+            execution["taskSupport"] = to_string(tool.task_support());
+        if (tool.sequential())
+            execution["concurrency"] = "sequential";
+        info.execution = execution;
+    }
+    info.icons = tool.icons();
+    info.annotations = tool.annotations();
+    if (tool.meta() && tool.meta()->is_object())
+        info._meta = *tool.meta();
+    if (!tool.tags().empty())
+    {
+        if (!info._meta)
+            info._meta = Json::object();
+        if (!info._meta->contains("fastmcp") || !(*info._meta)["fastmcp"].is_object())
+            (*info._meta)["fastmcp"] = Json::object();
+        (*info._meta)["fastmcp"]["tags"] = tool.tags();
+    }
+    if (tool.app() && !tool.app()->empty())
+        info.app = *tool.app();
+    return info;
+}
+} // namespace
+
+void FastMCP::add_transform(std::shared_ptr<providers::transforms::Transform> transform)
+{
+    if (!transform)
+        throw ValidationError("transform cannot be null");
+    const std::size_t below = transforms_.size();
+    transform->on_attach([this, below]() { return tools_through(below); });
+    transforms_.push_back(std::move(transform));
+}
+
+std::vector<tools::Tool> FastMCP::aggregated_tools() const
+{
+    std::vector<tools::Tool> out;
+    for (const auto& info : list_aggregated_tools_info(false))
+    {
+        const std::string name = info.name;
+        out.push_back(tool_from_info(info, [this, name](const Json& args)
+                                     { return invoke_aggregated_tool(name, args, true); }));
+    }
+    return out;
+}
+
+std::vector<tools::Tool> FastMCP::tools_through(std::size_t count) const
+{
+    providers::transforms::ListToolsNext chain = [this]() { return aggregated_tools(); };
+    for (std::size_t i = 0; i < count && i < transforms_.size(); ++i)
+    {
+        auto transform = transforms_[i];
+        auto next = chain;
+        chain = [transform, next]() { return transform->list_tools(next); };
+    }
+    auto result = chain();
+    result.erase(std::remove_if(result.begin(), result.end(),
+                                [](const tools::Tool& t) { return t.is_hidden(); }),
+                 result.end());
+    return result;
+}
+
+std::optional<tools::Tool> FastMCP::transformed_tool(const std::string& name) const
+{
+    providers::transforms::GetToolNext chain =
+        [this](const std::string& tool_name) -> std::optional<tools::Tool>
+    {
+        for (auto& tool : aggregated_tools())
+            if (tool.name() == tool_name)
+                return tool;
+        return std::nullopt;
+    };
+    for (const auto& transform : transforms_)
+    {
+        auto next = chain;
+        chain = [transform, next](const std::string& tool_name)
+        { return transform->get_tool(tool_name, next); };
+    }
+    auto tool = chain(name);
+    if (tool && tool->is_hidden())
+        return std::nullopt;
+    return tool;
+}
+
+std::vector<client::ToolInfo> FastMCP::list_all_tools_info(bool include_shadowed) const
+{
+    if (transforms_.empty())
+        return list_aggregated_tools_info(include_shadowed);
+    std::vector<client::ToolInfo> out;
+    for (const auto& tool : tools_through(transforms_.size()))
+        out.push_back(info_from_tool(tool));
+    return out;
+}
+
+Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforce_timeout) const
+{
+    if (transforms_.empty())
+        return invoke_aggregated_tool(name, args, enforce_timeout);
+    if (auto tool = transformed_tool(name))
+        return tool->invoke(args, enforce_timeout);
+    // A name the transforms do not resolve may still be a hashed app address.
+    if (apps::parse_hashed_backend_name(name))
+        return invoke_aggregated_tool(name, args, enforce_timeout);
+    throw NotFoundError("tool not found: " + name);
+}
+
+std::optional<client::ToolInfo> FastMCP::find_tool_info(const std::string& name) const
+{
+    const auto listing = list_all_tools_info();
+    if (const auto* info = apps::find_listed_tool(listing, name))
+        return *info;
+    if (transforms_.empty())
+        return std::nullopt;
+    // A tool a server-level transform leaves unlisted but callable.
+    if (auto tool = transformed_tool(name))
+        return info_from_tool(*tool);
+    return std::nullopt;
+}
+
+bool FastMCP::may_read_resource(const std::string& uri) const
+{
+    if (!middleware_)
+        return true;
+    server::MiddlewareContext ctx;
+    ctx.method = "resources/read";
+    ctx.message = Json{{"method", "resources/read"}, {"params", {{"uri", uri}}}};
+    ctx.resource_uri = uri;
+    ctx.server = this;
+    ctx.timestamp = std::chrono::steady_clock::now();
+    try
+    {
+        for (const auto& mw : middleware_->middlewares())
+            mw->check_resource_access(ctx);
+    }
+    catch (const AuthorizationError&)
+    {
+        return false;
+    }
+    return true;
+}
+
 void FastMCP::add_provider(std::shared_ptr<providers::Provider> provider)
 {
     if (!provider)
@@ -1026,7 +1238,7 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
     return list_all_tools_info(false);
 }
 
-std::vector<client::ToolInfo> FastMCP::list_all_tools_info(bool include_shadowed) const
+std::vector<client::ToolInfo> FastMCP::list_aggregated_tools_info(bool include_shadowed) const
 {
     std::vector<client::ToolInfo> result;
     std::unordered_set<std::string> seen;
@@ -1381,7 +1593,8 @@ void FastMCP::namespace_resource_links(Json& result, const std::string& prefix)
             block["uri"] = add_resource_prefix(block["uri"].get<std::string>(), prefix);
 }
 
-Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforce_timeout) const
+Json FastMCP::invoke_aggregated_tool(const std::string& name, const Json& args,
+                                     bool enforce_timeout) const
 {
     // Try local tools first; one the caller may not use is absent to it
     if (tools_.has(name) && tool_allowed(tools_.get(name), name))

@@ -43,7 +43,15 @@ class Provider
     {
         if (!transform)
             throw ValidationError("transform cannot be null");
+        const std::size_t below = transforms_.size();
+        transform->on_attach([this, below]() { return list_tools_below(below); });
         transforms_.push_back(std::move(transform));
+    }
+
+    /// Whether any transform beyond the built-in visibility one was added.
+    bool has_transforms() const
+    {
+        return transforms_.size() > 1;
     }
 
     void enable(const std::vector<std::string>& keys = {}, bool only = false)
@@ -66,6 +74,23 @@ class Provider
         transforms::ListToolsNext chain = [this]() { return list_tools(); };
         for (const auto& transform : transforms_)
         {
+            auto next = chain;
+            chain = [transform, next]() { return transform->list_tools(next); };
+        }
+        auto result = chain();
+        result.erase(std::remove_if(result.begin(), result.end(),
+                                    [](const tools::Tool& t) { return t.is_hidden(); }),
+                     result.end());
+        return result;
+    }
+
+    /// The tools as the first @p count transforms leave them (hidden ones dropped).
+    std::vector<tools::Tool> list_tools_below(std::size_t count) const
+    {
+        transforms::ListToolsNext chain = [this]() { return list_tools(); };
+        for (std::size_t i = 0; i < count && i < transforms_.size(); ++i)
+        {
+            auto transform = transforms_[i];
             auto next = chain;
             chain = [transform, next]() { return transform->list_tools(next); };
         }

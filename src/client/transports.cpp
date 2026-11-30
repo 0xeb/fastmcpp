@@ -214,6 +214,11 @@ fastmcpp::Json StdioTransport::request(const std::string& route, const fastmcpp:
     return send_message(route, payload, true);
 }
 
+void StdioTransport::set_notification_callback(std::function<void(const fastmcpp::Json&)> callback)
+{
+    notification_callback_ = std::move(callback);
+}
+
 void StdioTransport::notify(const std::string& route, const fastmcpp::Json& payload)
 {
     // A notification carries no "id"; the server must not reply, so waiting for
@@ -391,18 +396,29 @@ fastmcpp::Json StdioTransport::send_message(const std::string& route, const fast
             if (line.empty())
                 continue;
 
+            fastmcpp::Json parsed;
             try
             {
-                auto parsed = fastmcpp::util::json::parse(line);
-                if (parsed.contains("id") && parsed["id"].is_number_integer() &&
-                    parsed["id"].get<int64_t>() == id)
-                {
-                    return parsed;
-                }
+                parsed = fastmcpp::util::json::parse(line);
             }
             catch (...)
             {
                 // Ignore non-JSON stdout lines (e.g., server logs)
+                continue;
+            }
+            if (parsed.contains("id") && parsed["id"].is_number_integer() &&
+                parsed["id"].get<int64_t>() == id)
+                return parsed;
+            if (notification_callback_ && parsed.is_object() && parsed.contains("method") &&
+                !parsed.contains("id"))
+            {
+                try
+                {
+                    notification_callback_(parsed);
+                }
+                catch (...)
+                {
+                }
             }
         }
     }
@@ -590,6 +606,13 @@ void SseClientTransport::set_server_request_handler(ServerRequestHandler handler
     server_request_handler_ = std::move(handler);
 }
 
+void SseClientTransport::set_notification_callback(
+    std::function<void(const fastmcpp::Json&)> callback)
+{
+    std::lock_guard<std::mutex> lock(request_handler_mutex_);
+    notification_callback_ = std::move(callback);
+}
+
 void SseClientTransport::reset(bool /*full*/)
 {
     stop_sse_listener();
@@ -722,7 +745,26 @@ void SseClientTransport::stop_sse_listener()
 void SseClientTransport::process_sse_event(const fastmcpp::Json& event)
 {
     if (!event.contains("id"))
+    {
+        if (!event.is_object() || !event.contains("method"))
+            return;
+        std::function<void(const fastmcpp::Json&)> callback;
+        {
+            std::lock_guard<std::mutex> lock(request_handler_mutex_);
+            callback = notification_callback_;
+        }
+        if (callback)
+        {
+            try
+            {
+                callback(event);
+            }
+            catch (...)
+            {
+            }
+        }
         return;
+    }
 
     const fastmcpp::Json id_val = event.at("id");
 

@@ -71,7 +71,7 @@ class HttpTransport : public ITransport
 // Launches an MCP stdio server as a subprocess and performs JSON-RPC requests
 // over its stdin/stdout. By default, the subprocess is kept alive between calls;
 // pass keep_alive=false to spawn per call.
-class StdioTransport : public ITransport
+class StdioTransport : public ITransport, public INotificationTransport
 {
   public:
     /// Construct a StdioTransport with optional stderr logging (v2.13.0+)
@@ -111,6 +111,9 @@ class StdioTransport : public ITransport
         return keep_alive_;
     }
 
+    /// Server notifications read while waiting for a response go here.
+    void set_notification_callback(std::function<void(const fastmcpp::Json&)> callback) override;
+
   private:
     /// Shared implementation for requests and notifications.
     /// @param expect_response false for notifications, where waiting for a reply
@@ -124,6 +127,7 @@ class StdioTransport : public ITransport
     std::ostream* log_stream_ = nullptr;
     bool keep_alive_{true};
     int64_t next_id_{1};
+    std::function<void(const fastmcpp::Json&)> notification_callback_;
 
     struct State;
     std::unique_ptr<State> state_;
@@ -139,7 +143,8 @@ class StdioTransport : public ITransport
 class SseClientTransport : public ITransport,
                            public IServerRequestTransport,
                            public IResettableTransport,
-                           public ISessionTransport
+                           public ISessionTransport,
+                           public INotificationTransport
 {
   public:
     /// Construct an SSE client transport
@@ -170,6 +175,8 @@ class SseClientTransport : public ITransport,
 
     void set_server_request_handler(ServerRequestHandler handler) override;
 
+    void set_notification_callback(std::function<void(const fastmcpp::Json&)> callback) override;
+
     void reset(bool full = false) override;
 
   private:
@@ -198,6 +205,7 @@ class SseClientTransport : public ITransport,
 
     std::mutex request_handler_mutex_;
     ServerRequestHandler server_request_handler_;
+    std::function<void(const fastmcpp::Json&)> notification_callback_;
 };
 
 /// Streamable HTTP client transport for connecting to MCP servers using the
