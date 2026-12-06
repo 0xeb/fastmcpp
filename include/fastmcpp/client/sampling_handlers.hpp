@@ -37,7 +37,7 @@ struct AnthropicOptions
     std::optional<std::string> api_key;
     std::string api_key_env = "ANTHROPIC_API_KEY";
 
-    std::string default_model = "claude-sonnet-4-5";
+    std::string default_model = "claude-sonnet-4-6";
     std::string anthropic_version = "2023-06-01";
 
     int timeout_ms = 60000;
