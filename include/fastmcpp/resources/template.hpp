@@ -33,6 +33,7 @@ struct TemplateParameter
     bool is_wildcard{false}; // {var*} vs {var}
     bool is_query{false};    // {?var} query param
     ParamKind kind{ParamKind::String};
+    bool is_list{false};
 };
 
 /// MCP Resource Template definition
@@ -64,6 +65,7 @@ struct ResourceTemplate
     // Parsed template info (populated by parse())
     std::vector<TemplateParameter> parsed_params;
     std::regex uri_regex;
+    bool proxy{false};
 
     /// Parse the URI template and build regex
     void parse();
@@ -80,7 +82,19 @@ struct ResourceTemplate
     /// coercing each value using the per-parameter kind populated by parse().
     /// Invalid booleans / numbers raise fastmcpp::ValidationError instead of
     /// silently passing through.
-    Json build_typed_params(const std::unordered_map<std::string, std::string>& raw) const;
+    Json build_typed_params(const std::unordered_map<std::string, std::string>& raw,
+                            const std::string& uri = {}) const;
+
+    /// Bind a proxy read before a provider transform changes the URI namespace.
+    void bind_proxy_uri(const std::string& uri);
+
+    /// Canonical expansion with the original query preserved for forwarded reads.
+    std::optional<std::string> forward_uri(const std::string& uri) const;
+
+    void enforce_security(const std::unordered_map<std::string, std::string>& raw,
+                          const std::string& uri,
+                          const std::optional<ResourceSecurity>& server_default) const;
+    std::vector<std::string> available_versions;
 };
 
 /// Extract path parameters from URI template: {var}, {var*}

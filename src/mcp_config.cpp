@@ -24,8 +24,8 @@ const std::set<std::string> kCommonKeys = {
     "timeout", "description", "icon", "authentication", "tools", "include_tags", "exclude_tags"};
 const std::set<std::string> kStdioKeys = {"command", "args", "env",       "transport",
                                           "type",    "cwd",  "keep_alive"};
-const std::set<std::string> kRemoteKeys = {"url",  "transport",        "headers",
-                                           "auth", "sse_read_timeout", "max_sse_event_size"};
+const std::set<std::string> kRemoteKeys = {
+    "url", "type", "transport", "headers", "auth", "sse_read_timeout", "max_sse_event_size"};
 
 std::optional<std::set<std::string>> tag_set(const Json& value)
 {
@@ -229,6 +229,8 @@ Server server_from_json(const Json& value)
     if (value.contains("url"))
     {
         RemoteServer server;
+        if (value.contains("type") && !value["type"].is_null())
+            server.type = value["type"].get<std::string>();
         server.url = value["url"].get<std::string>();
         if (value.contains("transport") && value["transport"].is_string())
         {
@@ -280,6 +282,8 @@ Json server_to_json(const Server& server)
     {
         const auto& remote = std::get<RemoteServer>(server);
         out["url"] = remote.url;
+        if (remote.type)
+            out["type"] = *remote.type;
         if (remote.transport)
             out["transport"] = *remote.transport;
         Json headers = Json::object();
@@ -309,7 +313,10 @@ std::unique_ptr<client::ITransport> make_transport(const Server& server)
         return transport;
     }
     const auto& remote = std::get<RemoteServer>(server);
-    const std::string kind = remote.transport.value_or(infer_transport_type_from_url(remote.url));
+    const std::string kind = remote.transport.value_or(
+        remote.type == "http" || remote.type == "streamable-http" || remote.type == "sse"
+            ? *remote.type
+            : infer_transport_type_from_url(remote.url));
     const auto [origin, path] = split_url(remote.url);
     if (kind == "sse")
     {
@@ -433,6 +440,8 @@ MCPConfig MCPConfig::from_file(const std::filesystem::path& path)
         std::ostringstream buffer;
         buffer << in.rdbuf();
         content = buffer.str();
+        if (content.compare(0, 3, "\xef\xbb\xbf") == 0)
+            content.erase(0, 3);
     }
     if (content.find_first_not_of(" \t\r\n") == std::string::npos)
         throw std::invalid_argument("No MCP servers defined in the config: " + path.string());
@@ -480,7 +489,10 @@ void update_config_file(const std::filesystem::path& path, const std::string& se
         std::ostringstream buffer;
         if (in)
             buffer << in.rdbuf();
-        if (buffer.str().find_first_not_of(" \t\r\n") != std::string::npos)
+        auto content = buffer.str();
+        if (content.compare(0, 3, "\xef\xbb\xbf") == 0)
+            content.erase(0, 3);
+        if (content.find_first_not_of(" \t\r\n") != std::string::npos)
             config = MCPConfig::from_file(path);
     }
     auto existing = config.mcpServers.find(server_name);
@@ -493,7 +505,10 @@ void update_config_file(const std::filesystem::path& path, const std::string& se
         Json merged = server_to_json(existing->second);
         Json updates = server_to_json(server);
         for (auto it = updates.begin(); it != updates.end(); ++it)
-            merged[it.key()] = it.value();
+            if (it.key() == "env" && merged.contains("env") && merged["env"].is_object())
+                merged["env"].update(it.value());
+            else
+                merged[it.key()] = it.value();
         config.add_server(server_name, server_from_json(merged));
     }
     config.write_to_file(path);

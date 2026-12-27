@@ -45,6 +45,7 @@ class CurlTransport : public HttpRpcTransport
                            bool verify_ssl = true);
 
     ~CurlTransport() override;
+    std::unique_ptr<ITransport> new_session() const override;
 
     /// Connect and total-request timeouts. Defaults mirror the MCP HTTP
     /// guidance used by the cpp-httplib transport: 30 s connect, 5 min total.

@@ -360,6 +360,8 @@ class OAuthProvider : public AuthProvider
     virtual OAuthToken exchange_identity_assertion(const OAuthClientInformation& client,
                                                    const IdentityAssertionParams& params);
 
+    virtual OAuthToken exchange_workload_grant(const IdentityAssertionParams& params);
+
     std::optional<AccessToken> verify_token(const std::string& token) override;
     /// The registration's valid scopes, else the required scopes.
     std::vector<std::string> scopes_supported() const override;
@@ -411,15 +413,16 @@ class TokenHandler
 {
   public:
     TokenHandler(OAuthProvider& provider, std::shared_ptr<ClientAuthenticator> authenticator,
-                 bool identity_assertion_enabled = false);
+                 bool identity_assertion_enabled = false, bool workload_grant_enabled = false);
     CustomRouteResponse handle(const CustomRouteRequest& req) const;
 
   private:
-    std::optional<CustomRouteResponse> maybe_handle_id_jag(const CustomRouteRequest& req,
-                                                           FormData& form) const;
+    std::optional<CustomRouteResponse> maybe_handle_jwt_bearer(const CustomRouteRequest& req,
+                                                               FormData& form) const;
     OAuthProvider& provider_;
     std::shared_ptr<ClientAuthenticator> authenticator_;
     bool identity_assertion_enabled_;
+    bool workload_grant_enabled_;
 };
 
 /// The `/authorize` endpoint (GET query or POST form).

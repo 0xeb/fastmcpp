@@ -984,9 +984,12 @@ struct OAuth::State
     std::optional<Json> client_info;
     std::optional<OAuthToken> tokens;
     std::optional<double> token_expiry;
+    std::optional<std::string> token_issuer;
+    std::optional<std::string> issued_at_endpoint;
 
     // client_credentials (machine-to-machine) mode
     bool m2m = false;
+    bool jwt_bearer = false;
     std::optional<std::string> m2m_issuer;
     std::optional<std::string> m2m_scopes;
     /// private_key_jwt: mints the client assertion (RFC 7523 section 2.2).
@@ -1014,7 +1017,18 @@ struct OAuth::State
     void store_tokens(const OAuthToken& t)
     {
         const auto year = std::chrono::seconds(60LL * 60 * 24 * 365);
-        store->put("mcp-oauth-token", tokens_key(), t.to_json(), year);
+        Json stored = t.to_json();
+        if (!m2m)
+        {
+            token_issuer = expected_issuer();
+            issued_at_endpoint = token_endpoint();
+            // Keep the binding with the token so concurrent store users cannot
+            // accidentally pair a refresh token with another issuer.
+            stored["issuer"] = *token_issuer;
+            store->put("mcp-oauth-token-issuer", key_prefix() + "/token_issuer",
+                       Json{{"issuer", *token_issuer}}, year);
+        }
+        store->put("mcp-oauth-token", tokens_key(), stored, year);
         if (t.expires_in) // absolute expiry, so a reload does not reuse a stale expires_in
             store->put("mcp-oauth-token-expiry", expiry_key(),
                        Json{{"expires_at", now_seconds() + static_cast<double>(*t.expires_in)}},
@@ -1037,17 +1051,24 @@ struct OAuth::State
         store->remove("mcp-oauth-token", tokens_key());
         store->remove("mcp-oauth-client-info", client_info_key());
         store->remove("mcp-oauth-token-expiry", expiry_key());
+        store->remove("mcp-oauth-token-issuer", key_prefix() + "/token_issuer");
     }
 
     void initialize()
     {
         tokens.reset();
         token_expiry.reset();
+        issued_at_endpoint.reset();
+        token_issuer.reset();
+        if (auto issuer = store->get("mcp-oauth-token-issuer", key_prefix() + "/token_issuer"))
+            token_issuer = str_field(*issuer, "issuer");
         if (auto t = store->get("mcp-oauth-token", tokens_key()))
         {
             try
             {
                 tokens = OAuthToken::from_json(*t);
+                if (auto issuer = str_field(*t, "issuer"))
+                    token_issuer = *issuer;
             }
             catch (const OAuthTokenError&)
             {
@@ -1083,7 +1104,9 @@ struct OAuth::State
     }
     bool can_refresh() const
     {
-        return tokens && tokens->refresh_token && client_info;
+        return tokens && tokens->refresh_token && client_info && token_issuer &&
+               detail::issuers_match(*token_issuer, expected_issuer()) &&
+               issued_at_endpoint == token_endpoint();
     }
     void clear_tokens()
     {
@@ -1231,7 +1254,12 @@ struct OAuth::State
 
     // Discovery must also precede a refresh after loading credentials in a new process:
     // the token endpoint belongs to the authorization server, not the MCP resource server.
-    void discover(const AuthChallenge& ch)
+    struct DiscoveryUnavailable : OAuthFlowError
+    {
+        using OAuthFlowError::OAuthFlowError;
+    };
+
+    void discover(const AuthChallenge& ch, bool for_refresh = false)
     {
         const std::string www =
             ch.headers ? fastmcpp::client::detail::find_header(*ch.headers, "WWW-Authenticate")
@@ -1249,6 +1277,8 @@ struct OAuth::State
             for (const auto& url : detail::protected_resource_discovery_urls(www_prm, server_url))
             {
                 const HttpResponse r = metadata_request(url);
+                if (for_refresh && (r.status >= 500 || r.status == 429))
+                    throw DiscoveryUnavailable("OAuth discovery temporarily unavailable");
                 if (r.status >= 500 || r.status == 429)
                     prm_failed = r.status;
                 if (r.status != 200)
@@ -1280,15 +1310,19 @@ struct OAuth::State
                                      std::to_string(*prm_failed));
 
             const std::string issuer = expected_issuer();
+            if (for_refresh && token_issuer && !detail::issuers_match(*token_issuer, issuer))
+                return;
             // SEP-2352: credentials registered with another issuer are dropped.
             if (client_info)
             {
                 const auto id = str_field(*client_info, "client_id");
                 const auto bound_issuer = str_field(*client_info, "issuer");
-                const bool cimd =
-                    options.client_metadata_url && id && *id == *options.client_metadata_url;
+                const bool cimd = (!for_refresh || token_issuer) && options.client_metadata_url &&
+                                  id && *id == *options.client_metadata_url;
                 if (!cimd && bound_issuer && !detail::issuers_match(*bound_issuer, issuer))
                 {
+                    if (for_refresh)
+                        return;
                     client_info.reset();
                     clear_tokens();
                     oauth_metadata.reset();
@@ -1300,6 +1334,8 @@ struct OAuth::State
                  detail::authorization_server_discovery_urls(auth_server_url, server_url))
             {
                 const HttpResponse r = metadata_request(url);
+                if (for_refresh && (r.status >= 500 || r.status == 429))
+                    throw DiscoveryUnavailable("OAuth discovery temporarily unavailable");
                 if (r.status == 200)
                 {
                     if (auto asm_ = parse_authorization_server_metadata(r.body))
@@ -1493,6 +1529,7 @@ struct OAuth::State
     /// stored token is self-describing for a later step-up union.
     void accept_tokens(OAuthToken t)
     {
+        initialized = true;
         if (!t.scope)
             t.scope = str_field(client_metadata, "scope");
         tokens = t;
@@ -1530,11 +1567,14 @@ struct OAuth::State
             if (!oauth_metadata)
                 throw OAuthFlowError("Missing OAuth metadata for private_key_jwt flow");
             // The audience is the authorization server's issuer identifier (RFC 7523bis).
+            if (jwt_bearer)
+                data.front().second = "urn:ietf:params:oauth:grant-type:jwt-bearer";
             data.emplace_back(
-                "client_assertion",
+                jwt_bearer ? "assertion" : "client_assertion",
                 m2m_assertion_provider(str_field(*oauth_metadata, "issuer").value_or("")));
-            data.emplace_back("client_assertion_type",
-                              "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+            if (!jwt_bearer)
+                data.emplace_back("client_assertion_type",
+                                  "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
         }
         else
             prepare_token_auth(data, headers);
@@ -1573,14 +1613,35 @@ struct OAuth::State
                              "with HttpRpcTransport::set_auth(), which provides the URL.");
         if (!initialized)
             initialize();
-        if (!token_valid() && can_refresh())
+        if (!token_valid() && !issued_at_endpoint && tokens && tokens->refresh_token && client_info)
         {
+            try
+            {
+                discover({0, nullptr, protocol_version}, true);
+            }
+            catch (const DiscoveryUnavailable&)
+            {
+                return {};
+            }
+            catch (const TransportError&)
+            {
+                return {};
+            }
+            catch (const OAuthFlowError&)
+            {
+                oauth_metadata.reset();
+            }
             if (!oauth_metadata)
-                discover({0, nullptr, protocol_version});
-            // Discovery can discard credentials bound to a different issuer.
-            if (can_refresh() && !refresh())
-                initialized = false; // full re-authentication on the next challenge
+                tokens->refresh_token.reset();
+            else
+            {
+                issued_at_endpoint = token_endpoint();
+                if (!token_issuer)
+                    token_issuer = expected_issuer();
+            }
         }
+        if (!token_valid() && can_refresh() && !refresh())
+            initialized = false; // full re-authentication on the next challenge
         if (token_valid())
             return {{"Authorization", "Bearer " + tokens->access_token}};
         return {};
@@ -1837,7 +1898,31 @@ AssertionProvider static_assertion_provider(std::string token)
     return [token = std::move(token)](const std::string&) { return token; };
 }
 
+JWTBearerOAuth::JWTBearerOAuth(JWTBearerOptions options)
+    : PrivateKeyJWTOAuth(
+          [&]
+          {
+              PrivateKeyJWTOptions o;
+              o.client_id =
+                  "jwt-bearer:" + (options.cache_key ? *options.cache_key : token_urlsafe(24));
+              o.assertion_provider = std::move(options.assertion_provider);
+              o.mcp_url = std::move(options.mcp_url);
+              o.scopes = std::move(options.scopes);
+              o.issuer = std::move(options.issuer);
+              o.token_storage = std::move(options.token_storage);
+              o.http = std::move(options.http);
+              return o;
+          }(),
+          true)
+{
+}
+
 PrivateKeyJWTOAuth::PrivateKeyJWTOAuth(PrivateKeyJWTOptions options)
+    : PrivateKeyJWTOAuth(std::move(options), false)
+{
+}
+
+PrivateKeyJWTOAuth::PrivateKeyJWTOAuth(PrivateKeyJWTOptions options, bool bearer_grant)
 {
     if (options.client_id.empty())
         throw std::invalid_argument("private_key_jwt requires a client_id");
@@ -1857,8 +1942,11 @@ PrivateKeyJWTOAuth::PrivateKeyJWTOAuth(PrivateKeyJWTOptions options)
     o.token_storage = options.token_storage;
     o.http = options.http;
     o.client_id = options.client_id;
-    o.additional_client_metadata = {{"grant_types", Json::array({"client_credentials"})},
-                                    {"token_endpoint_auth_method", "private_key_jwt"}};
+    const char* grant =
+        bearer_grant ? "urn:ietf:params:oauth:grant-type:jwt-bearer" : "client_credentials";
+    o.additional_client_metadata = {
+        {"grant_types", Json::array({grant})},
+        {"token_endpoint_auth_method", bearer_grant ? "none" : "private_key_jwt"}};
     o.callback_port = 0;
     o.redirect_handler = [](const std::string&)
     { throw OAuthFlowError("client_credentials has no authorization redirect"); };
@@ -1869,6 +1957,7 @@ PrivateKeyJWTOAuth::PrivateKeyJWTOAuth(PrivateKeyJWTOptions options)
     OAuth::State& s = *impl_->state_;
     s.m2m = true;
     s.m2m_issuer = options.issuer;
+    s.jwt_bearer = bearer_grant;
     s.m2m_assertion_provider = std::move(options.assertion_provider);
     const std::string joined = join(options.scopes, " ");
     if (!joined.empty())
@@ -1900,7 +1989,8 @@ void PrivateKeyJWTOAuth::bind(const std::string& mcp_url)
 std::unordered_map<std::string, std::string> PrivateKeyJWTOAuth::headers(const HeaderRequest&)
 {
     std::lock_guard<std::mutex> lock(impl_->state_->mu);
-    return impl_->state_->auth_headers("PrivateKeyJWTOAuth");
+    return impl_->state_->auth_headers(impl_->state_->jwt_bearer ? "JWTBearerOAuth"
+                                                                 : "PrivateKeyJWTOAuth");
 }
 
 bool PrivateKeyJWTOAuth::handle_challenge(const AuthChallenge& challenge)

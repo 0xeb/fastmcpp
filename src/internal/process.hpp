@@ -17,6 +17,11 @@ namespace fastmcpp::process
 struct ProcessHandle;
 struct PipeHandle;
 
+#ifdef _WIN32
+/// Run a console command inheriting standard streams and return its exit code.
+int run_attached(const std::string& executable, const std::vector<std::string>& args);
+#endif
+
 /// Exception thrown when process operations fail
 class ProcessError : public std::runtime_error
 {

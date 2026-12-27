@@ -9,6 +9,8 @@
 #include "fastmcpp/util/http_methods.hpp"
 #include "fastmcpp/util/json.hpp"
 #include "http_auth_detail.hpp"
+#include "http_listeners.hpp"
+#include "running_calls.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -75,7 +77,7 @@ void write_jsonrpc(httplib::Response& res, const Json& msg)
 }
 
 /// Collects the notifications a request sends while it is served.
-struct CollectedNotifications
+struct CollectedNotifications : std::enable_shared_from_this<CollectedNotifications>
 {
     std::mutex mutex;
     std::vector<Json> messages;
@@ -84,10 +86,10 @@ struct CollectedNotifications
     {
         auto n = std::make_shared<RequestNotifier>();
         n->min_log_level = std::move(min_log_level);
-        n->send = [this](const Json& message)
+        n->send = [self = shared_from_this()](const Json& message)
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            messages.push_back(message);
+            std::lock_guard<std::mutex> lock(self->mutex);
+            self->messages.push_back(message);
         };
         return n;
     }
@@ -436,11 +438,21 @@ void StreamableHttpServerWrapper::handle_modern_post(const httplib::Request& req
     auto collected = std::make_shared<CollectedNotifications>();
     try
     {
-        RequestNotifierScope notifier_scope(
-            collected->notifier(requested_log_level(decoded.value("params", Json::object()))));
-        reply = mcp::DualEraHandler(handler_, request_state_security_)
+        detail::RunningCalls::Call active(*running_calls_, {}, decoded);
+        auto result = active.run(
+            collected->notifier(requested_log_level(decoded.value("params", Json::object()))),
+            [&]
+            {
+                return mcp::DualEraHandler(handler_, request_state_security_)
                     .enable_listen_streams()
                     .handle_modern(decoded, &headers, &param_headers);
+            });
+        if (!result)
+        {
+            res.status = 204;
+            return;
+        }
+        reply = std::move(*result);
     }
     catch (const fastmcpp::NotFoundError& e)
     {
@@ -575,9 +587,9 @@ void StreamableHttpServerWrapper::serve_listen_stream(std::shared_ptr<ServerStre
 StreamableHttpServerWrapper::StreamableHttpServerWrapper(
     McpHandler handler, std::string host, int port, std::string mcp_path, std::string auth_token,
     std::string cors_origin, std::unordered_map<std::string, std::string> response_headers)
-    : handler_(std::move(handler)), host_(std::move(host)), requested_port_(port),
-      mcp_path_(std::move(mcp_path)), auth_token_(std::move(auth_token)),
-      response_headers_(std::move(response_headers))
+    : handler_(std::move(handler)), running_calls_(std::make_shared<detail::RunningCalls>()),
+      host_(std::move(host)), requested_port_(port), mcp_path_(std::move(mcp_path)),
+      auth_token_(std::move(auth_token)), response_headers_(std::move(response_headers))
 {
     if (!cors_origin.empty() &&
         response_headers_.find("Access-Control-Allow-Origin") == response_headers_.end())
@@ -648,86 +660,80 @@ std::string StreamableHttpServerWrapper::generate_session_id()
     return oss.str();
 }
 
-void StreamableHttpServerWrapper::run_server()
-{
-    if (requested_port_ == 0) // Request any available port from the operating system.
-    {
-        const int bound_port = svr_->bind_to_any_port(host_.c_str());
-        if (bound_port != -1) // Returns -1 if some error occured.
-        {
-            bound_port_.store(bound_port);
-            svr_->listen_after_bind();
-        }
-    }
-    else
-    {
-        const bool success = svr_->bind_to_port(host_.c_str(), requested_port_);
-        if (success)
-        {
-            bound_port_.store(requested_port_);
-            svr_->listen_after_bind();
-        }
-    }
-    running_ = false;
-}
-
 bool StreamableHttpServerWrapper::start()
 {
-    if (running_)
+    return start_impl(nullptr);
+}
+
+bool StreamableHttpServerWrapper::start_on_sockets(const std::vector<HttpSocket>& sockets)
+{
+    return start_impl(&sockets);
+}
+
+bool StreamableHttpServerWrapper::start_impl(const std::vector<HttpSocket>* sockets)
+{
+    if (listeners_)
         return false;
 
-    bound_port_.store(0); // Reset the bound port's value.
-    svr_ = std::make_unique<httplib::Server>();
+    auto prepared = auth::prepare_http_auth(auth_, mcp_path_);
+    auth_gate_ = prepared.gate;
+    running_calls_->start();
     resumable_ = event_store_ ? std::make_shared<ResumableRegistry>() : nullptr;
-    host_origin_reject_ =
-        install_host_origin_guard(*svr_, HostOriginGuard(host_origin_guard_options_), host_);
+    auto listeners = std::make_unique<detail::HttpListeners>();
+    if (!listeners->start(
+            sockets, host_, requested_port_,
+            [this, &prepared](httplib::Server& server, const std::string& host)
+            { configure(server, host, prepared); }, running_, bound_port_, bound_host_))
+        return false;
+    listeners_ = std::move(listeners);
+    return true;
+}
+
+void StreamableHttpServerWrapper::configure(httplib::Server& server, const std::string& host,
+                                            const auth::HttpAuth& prepared)
+{
+    const auto reject =
+        install_host_origin_guard(server, HostOriginGuard(host_origin_guard_options_), host);
 
     // Security: Set payload and timeout limits to prevent DoS
-    svr_->set_payload_max_length(10 * 1024 * 1024); // 10MB max payload
-    svr_->set_read_timeout(30, 0);                  // 30 second read timeout
-    svr_->set_write_timeout(30, 0);                 // 30 second write timeout
+    server.set_payload_max_length(max_request_body_size_);
+    server.set_read_timeout(30, 0);
+    server.set_write_timeout(30, 0);
     // Each open subscriptions/listen stream holds a worker for its lifetime.
     const size_t workers = worker_threads_;
-    svr_->new_task_queue = [workers] { return new httplib::ThreadPool(workers); };
+    server.new_task_queue = [workers] { return new httplib::ThreadPool(workers); };
 
-    auth_gate_.reset();
     if (auth_)
     {
-        auto prepared = auth::prepare_http_auth(auth_, mcp_path_);
-        auth_gate_ = prepared.gate;
-        detail::register_auth_routes(
-            *svr_, prepared.routes, [this](const httplib::Request& req, httplib::Response& res)
-            { return host_origin_reject_ && host_origin_reject_(req, res); },
-            [this](httplib::Response& res) { apply_additional_response_headers(res); });
+        detail::register_auth_routes(server, prepared.routes, reject, [this](httplib::Response& res)
+                                     { apply_additional_response_headers(res); });
     }
 
     for (const auto& route : custom_routes_)
-        detail::register_custom_route(
-            *svr_, route, [this](const httplib::Request& req, httplib::Response& res)
-            { return host_origin_reject_ && host_origin_reject_(req, res); },
-            [this](httplib::Response& res) { apply_additional_response_headers(res); });
+        detail::register_custom_route(server, route, reject, [this](httplib::Response& res)
+                                      { apply_additional_response_headers(res); });
 
     // Handle OPTIONS for CORS preflight
-    svr_->Options(mcp_path_,
-                  [this](const httplib::Request&, httplib::Response& res)
-                  {
-                      res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-                      res.set_header("Access-Control-Allow-Headers",
-                                     "Content-Type, Authorization, Mcp-Session-Id, "
-                                     "MCP-Protocol-Version, Mcp-Method, Mcp-Name");
-                      apply_additional_response_headers(res);
-                      res.status = 204;
-                  });
+    server.Options(mcp_path_,
+                   [this](const httplib::Request&, httplib::Response& res)
+                   {
+                       res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+                       res.set_header("Access-Control-Allow-Headers",
+                                      "Content-Type, Authorization, Mcp-Session-Id, "
+                                      "MCP-Protocol-Version, Mcp-Method, Mcp-Name");
+                       apply_additional_response_headers(res);
+                       res.status = 204;
+                   });
 
     // Set up MCP endpoint (POST)
-    svr_->Post(
+    server.Post(
         mcp_path_,
-        [this](const httplib::Request& req, httplib::Response& res)
+        [this, reject](const httplib::Request& req, httplib::Response& res)
         {
             // Requests carrying a body reach here still guarded: the pre-routing
             // handler cannot reject them without leaving the body unread. See
             // host_origin_guard.hpp.
-            if (host_origin_reject_ && host_origin_reject_(req, res))
+            if (reject(req, res))
                 return;
 
             // Apply CORS / additional headers up-front so they are present on every
@@ -896,7 +902,8 @@ bool StreamableHttpServerWrapper::start()
                     // This is required by JSON-RPC 2.0 spec and MCP protocol
                     try
                     {
-                        handler_(message); // Process but ignore result
+                        if (!running_calls_->cancel(session_id, message))
+                            handler_(message); // Process but ignore result
                     }
                     catch (...)
                     {
@@ -918,18 +925,28 @@ bool StreamableHttpServerWrapper::start()
                     serve_resumable_post(req, res, message, session_id, negotiated);
                     return;
                 }
-                CollectedNotifications collected;
-                Json response;
+                auto collected = std::make_shared<CollectedNotifications>();
+                detail::RunningCalls::Call active(*running_calls_, session_id, message);
+                if (!get_session(session_id))
                 {
-                    RequestNotifierScope notifier_scope(collected.notifier(std::nullopt));
-                    response = mcp::DualEraHandler(handler_, request_state_security_)
-                                   .handle_handshake(message, negotiated);
+                    res.status = 404;
+                    return;
                 }
+                auto result =
+                    active.run(collected->notifier(std::nullopt),
+                               [&]
+                               {
+                                   return mcp::DualEraHandler(handler_, request_state_security_)
+                                       .handle_handshake(message, negotiated);
+                               });
+                Json response =
+                    result ? std::move(*result)
+                           : mcp::make_error_response(message["id"], -32800, "Request cancelled");
 
                 // Set session ID header in response
                 res.set_header("Mcp-Session-Id", session_id);
 
-                auto notifications = collected.take();
+                auto notifications = collected->take();
                 if (!notifications.empty() && accept_types(req).second)
                 {
                     write_reply(res, response, std::move(notifications), true);
@@ -1001,11 +1018,11 @@ bool StreamableHttpServerWrapper::start()
         });
 
     // Handle GET request to return 405 Method Not Allowed
-    svr_->Get(
+    server.Get(
         mcp_path_,
-        [this](const httplib::Request& req, httplib::Response& res)
+        [this, reject](const httplib::Request& req, httplib::Response& res)
         {
-            if (host_origin_reject_ && host_origin_reject_(req, res))
+            if (reject(req, res))
                 return;
 
             // CORS / additional headers must be applied on every response, including
@@ -1046,10 +1063,12 @@ bool StreamableHttpServerWrapper::start()
     // Without this handler, httplib would fall back to its default 404 response,
     // which does not carry the configured CORS headers - causing browsers to report
     // a "No 'Access-Control-Allow-Origin' header is present" error.
-    svr_->Delete(
+    server.Delete(
         mcp_path_,
-        [this](const httplib::Request& req, httplib::Response& res)
+        [this, reject](const httplib::Request& req, httplib::Response& res)
         {
+            if (reject(req, res))
+                return;
             apply_additional_response_headers(res);
 
             auto admitted = detail::authenticate_request(auth_gate_, req, res);
@@ -1097,6 +1116,9 @@ bool StreamableHttpServerWrapper::start()
                 }
             }
 
+            if (did_remove)
+                running_calls_->close_session(session_id);
+
             if (did_remove && resumable_)
             {
                 std::lock_guard<std::mutex> lock(resumable_->mutex);
@@ -1115,35 +1137,6 @@ bool StreamableHttpServerWrapper::start()
                 res.set_content("{\"error\":\"Invalid or expired session\"}", "application/json");
             }
         });
-
-    running_ = true;
-
-    thread_ = std::thread([this]() { run_server(); });
-
-    // Wait for server to be ready using GET (returns 405, but shows server is up)
-    for (int attempt = 0; attempt < 20; ++attempt)
-    {
-        if (running_)
-        {
-            if (const int bp = port(); bp > 0)
-            {
-                httplib::Client probe(host_.c_str(), bp);
-                probe.set_connection_timeout(std::chrono::seconds(2));
-                probe.set_read_timeout(std::chrono::seconds(2));
-                auto res = probe.Get(mcp_path_.c_str());
-                if (res)
-                    return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        else
-        {
-            stop();
-            return false; // thread_ signalled failure.
-        }
-    }
-
-    return true;
 }
 
 void StreamableHttpServerWrapper::serve_resumable_post(const httplib::Request& req,
@@ -1151,6 +1144,13 @@ void StreamableHttpServerWrapper::serve_resumable_post(const httplib::Request& r
                                                        const std::string& session_id,
                                                        const std::optional<std::string>& negotiated)
 {
+    auto active =
+        std::make_shared<detail::RunningCalls::Call>(*running_calls_, session_id, message);
+    if (!get_session(session_id))
+    {
+        res.status = 404;
+        return;
+    }
     const std::string version =
         negotiated.value_or(message.value("method", "") == "initialize" &&
                                     message.contains("params") && message["params"].is_object()
@@ -1197,7 +1197,7 @@ void StreamableHttpServerWrapper::serve_resumable_post(const httplib::Request& r
     auto token = current_access_token_handle();
     auto transport = telemetry::current_network_transport();
     std::thread worker(
-        [stream, notifier, done, handler, security, token, transport, message, negotiated]()
+        [stream, notifier, done, handler, security, token, transport, message, negotiated, active]()
         {
             AccessTokenScope access_scope(token);
             std::optional<telemetry::NetworkTransportScope> network_scope;
@@ -1205,11 +1205,17 @@ void StreamableHttpServerWrapper::serve_resumable_post(const httplib::Request& r
                 network_scope.emplace(*transport);
             Json reply;
             {
-                RequestNotifierScope notifier_scope(notifier);
                 try
                 {
-                    reply = mcp::DualEraHandler(handler, security)
-                                .handle_handshake(message, negotiated);
+                    auto result = active->run(notifier,
+                                              [&]
+                                              {
+                                                  return mcp::DualEraHandler(handler, security)
+                                                      .handle_handshake(message, negotiated);
+                                              });
+                    reply = result ? std::move(*result)
+                                   : mcp::make_error_response(message["id"], -32800,
+                                                              "Request cancelled");
                 }
                 catch (const fastmcpp::NotFoundError& e)
                 {
@@ -1335,22 +1341,18 @@ void StreamableHttpServerWrapper::close_listen_streams(std::chrono::milliseconds
 
 void StreamableHttpServerWrapper::stop()
 {
+    running_calls_->stop();
     // Open listen streams end gracefully: each sends its closing result before
     // the server stops writing. One a client stopped reading is cut off.
-    if (svr_ && running_)
+    if (listeners_ && running_)
         close_listen_streams(std::chrono::seconds(2));
 
     running_ = false;
 
-    // Drain active streamable-HTTP responses
-    // before tearing down session state. httplib's svr_->stop() begins quiescing
-    // in-flight requests; we keep `sessions_` populated so any handler still flushing
-    // a final SSE event can resolve its session_id, then clear after the listening
-    // thread joins (i.e. all handlers have returned).
-    if (svr_)
-        svr_->stop();
-    if (thread_.joinable())
-        thread_.join();
+    // Keep sessions alive until all listeners have drained in-flight requests.
+    // A handler flushing a final SSE event can still need its session.
+    listeners_.reset();
+    bound_host_.clear();
 
     if (resumable_)
     {

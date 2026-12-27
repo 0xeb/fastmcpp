@@ -974,6 +974,11 @@ StreamableHttpTransport::StreamableHttpTransport(
 {
 }
 
+std::unique_ptr<ITransport> StreamableHttpTransport::new_session() const
+{
+    return fresh_streamable_session<StreamableHttpTransport>();
+}
+
 StreamableHttpTransport::~StreamableHttpTransport() = default;
 
 HttpResponse

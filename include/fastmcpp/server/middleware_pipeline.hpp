@@ -453,6 +453,8 @@ class CachingMiddleware : public Middleware
   private:
     // Key = partition (per client) + method + canonical params signature. nlohmann::json objects
     // are key-ordered, so dump() is a stable canonical form for the arguments/cursor/uri.
+    static std::optional<std::string> visible_components(const MiddlewareContext& ctx);
+
     std::string cache_key(const MiddlewareContext& ctx) const
     {
         std::string partition;
@@ -469,7 +471,11 @@ class CachingMiddleware : public Middleware
 
     Json cached_call(const MiddlewareContext& ctx, CallNext& call_next, std::chrono::seconds ttl)
     {
-        const std::string key = cache_key(ctx);
+        // Resolve before locking. Providers and authorization hooks can run user code.
+        auto visible = visible_components(ctx);
+        if (!visible)
+            return call_next(ctx);
+        const std::string key = cache_key(ctx) + "\x1e" + *visible;
         auto now = std::chrono::steady_clock::now();
 
         // Check cache
@@ -492,6 +498,12 @@ class CachingMiddleware : public Middleware
 
         // Cache miss - call next and cache result
         auto result = call_next(ctx);
+
+        if (result.contains("error") ||
+            (result.contains("result") && result["result"].is_object() &&
+             (result["result"].value("isError", false) ||
+              result["result"].value("resultType", "complete") != "complete")))
+            return result;
 
         // Check size limit
         auto result_str = result.dump();

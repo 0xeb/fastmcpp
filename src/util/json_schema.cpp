@@ -884,12 +884,56 @@ Json resolve_root_ref(const Json& schema)
     return copy_schema(schema, false);
 }
 
+// Literal objects can contain a "$ref" key as data. Hide those keys while
+// resolving pointers, including during the remote-reference stripping pass.
+static bool rename_literal_refs(Json& root, const std::string& marker, bool restore)
+{
+    static const std::unordered_set<std::string> maps = {
+        "properties",  "patternProperties", "$defs",
+        "definitions", "dependentSchemas",  "dependencies"};
+    static const std::unordered_set<std::string> literals = {"default", "const", "examples",
+                                                             "example", "enum"};
+    std::vector<std::pair<Json*, bool>> stack{{&root, false}};
+    bool leaked = false;
+    while (!stack.empty())
+    {
+        auto [node, literal] = stack.back();
+        stack.pop_back();
+        if (node->is_array())
+        {
+            for (auto& item : *node)
+                stack.emplace_back(&item, literal);
+            continue;
+        }
+        if (!node->is_object())
+            continue;
+        const auto& from = restore ? marker : std::string("$ref");
+        if ((restore || literal) && node->contains(from))
+        {
+            if (!literal)
+                leaked = true;
+            Json value = std::move((*node)[from]);
+            node->erase(from);
+            (*node)[restore ? "$ref" : marker] = std::move(value);
+        }
+        for (auto& [key, child] : node->items())
+        {
+            if (!literal && maps.count(key) && child.is_object())
+                for (auto& sub : child)
+                    stack.emplace_back(&sub, false);
+            else
+                stack.emplace_back(&child, literal || literals.count(key));
+        }
+    }
+    return leaked;
+}
+
 /// Resolve local `$ref`s by inlining their definitions, keeping keywords next to `$ref`.
 ///
 /// For circular schemas, and for schemas whose inlined form would be very large or deeply
 /// nested, only the root-level `$ref` is resolved and `$defs` is kept for nested references.
 /// Remote `$ref` values are stripped first (SSRF/LFI guard when proxying schemas).
-Json dereference_refs(const Json& schema)
+static Json dereference_impl(const Json& schema)
 {
     if (!schema.is_structured())
         return schema;
@@ -930,6 +974,41 @@ Json dereference_refs(const Json& schema)
     {
         return fallback();
     }
+}
+
+Json dereference_refs(const Json& schema)
+{
+    std::string marker(1, '\0');
+    marker += "literal-$ref";
+    std::vector<const Json*> nodes{&schema};
+    bool found = false;
+    while (!nodes.empty())
+    {
+        auto node = nodes.back();
+        nodes.pop_back();
+        if (!node->is_structured())
+            continue;
+        found |= node->contains("$ref");
+        for (auto it = node->begin(); it != node->end(); ++it)
+        {
+            if (node->is_object() && it.key().compare(0, marker.size(), marker) == 0)
+                marker = it.key() + "_";
+            if (it->is_structured())
+                nodes.push_back(&*it);
+        }
+    }
+    if (!found)
+        return dereference_impl(schema);
+    Json hidden = copy_schema(schema, false);
+    rename_literal_refs(hidden, marker, false);
+    Json result = dereference_impl(hidden);
+    if (rename_literal_refs(result, marker, true))
+    {
+        // A pointer into literal data would otherwise create a schema reference.
+        result = resolve_root_ref(copy_schema(hidden, true));
+        rename_literal_refs(result, marker, true);
+    }
+    return result;
 }
 
 } // namespace fastmcpp::util::schema

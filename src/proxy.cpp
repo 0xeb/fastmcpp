@@ -31,6 +31,7 @@ client::ToolInfo ProxyApp::tool_to_info(const tools::Tool& tool)
 {
     client::ToolInfo info;
     info.name = tool.name();
+    info.version = tool.version();
     info.description = tool.description();
     info.inputSchema = tool.input_schema();
     if (!tool.output_schema().is_null() && tool.output_schema().value("type", "") == "object")
@@ -49,6 +50,9 @@ client::ResourceInfo ProxyApp::resource_to_info(const resources::Resource& res)
     client::ResourceInfo info;
     info.uri = res.uri;
     info.name = res.name;
+    info.version = res.version;
+    if (!res.available_versions.empty())
+        info._meta = Json{{"fastmcp", {{"versions", res.available_versions}}}};
     info.description = res.description;
     info.mimeType = res.mime_type;
     info.title = res.title;
@@ -64,6 +68,9 @@ client::ResourceTemplate ProxyApp::template_to_info(const resources::ResourceTem
     client::ResourceTemplate info;
     info.uriTemplate = templ.uri_template;
     info.name = templ.name;
+    info.version = templ.version;
+    if (!templ.available_versions.empty())
+        info._meta = Json{{"fastmcp", {{"versions", templ.available_versions}}}};
     info.description = templ.description;
     info.mimeType = templ.mime_type;
     info.title = templ.title;
@@ -78,6 +85,9 @@ client::PromptInfo ProxyApp::prompt_to_info(const prompts::Prompt& prompt)
 {
     client::PromptInfo info;
     info.name = prompt.name;
+    info.version = prompt.version;
+    if (!prompt.available_versions.empty())
+        info._meta = Json{{"fastmcp", {{"versions", prompt.available_versions}}}};
     info.description = prompt.description;
 
     // Convert arguments
@@ -111,7 +121,15 @@ std::vector<client::ToolInfo> ProxyApp::list_all_tools() const
     for (const auto& name : local_tools_.list_names())
     {
         local_names.insert(name);
-        result.push_back(tool_to_info(local_tools_.get(name)));
+        auto info = tool_to_info(local_tools_.get(name));
+        if (info.version)
+        {
+            Json versions = Json::array();
+            for (const auto& entry : local_tools_.versions(name))
+                versions.push_back(*entry.first);
+            info._meta = Json{{"fastmcp", {{"versions", versions}}}};
+        }
+        result.push_back(std::move(info));
     }
 
     // Try to fetch remote tools
@@ -149,7 +167,8 @@ std::vector<client::ResourceInfo> ProxyApp::list_all_resources() const
     std::vector<client::ResourceInfo> result;
 
     // Add local resources first
-    for (const auto& res : local_resources_.list())
+    for (const auto& res : util::versions::collapse(local_resources_.list(),
+                                                    [](const auto& item) { return item.uri; }))
     {
         local_uris.insert(res.uri);
         result.push_back(resource_to_info(res));
@@ -183,7 +202,8 @@ std::vector<client::ResourceTemplate> ProxyApp::list_all_resource_templates() co
     std::vector<client::ResourceTemplate> result;
 
     // Add local templates first
-    for (const auto& templ : local_resources_.list_templates())
+    for (const auto& templ : util::versions::collapse(
+             local_resources_.list_templates(), [](const auto& item) { return item.uri_template; }))
     {
         local_templates.insert(templ.uri_template);
         result.push_back(template_to_info(templ));
@@ -217,7 +237,8 @@ std::vector<client::PromptInfo> ProxyApp::list_all_prompts() const
     std::vector<client::PromptInfo> result;
 
     // Add local prompts first
-    for (const auto& prompt : local_prompts_.list())
+    for (const auto& prompt : util::versions::collapse(local_prompts_.list(),
+                                                       [](const auto& item) { return item.name; }))
     {
         local_names.insert(prompt.name);
         result.push_back(prompt_to_info(prompt));
@@ -250,13 +271,14 @@ std::vector<client::PromptInfo> ProxyApp::list_all_prompts() const
 // =========================================================================
 
 client::CallToolResult ProxyApp::invoke_tool(const std::string& name, const Json& args,
-                                             bool enforce_timeout) const
+                                             bool enforce_timeout,
+                                             std::optional<std::string> version) const
 {
     // Try local first
     try
     {
-        auto result_json = local_tools_.invoke(name, args, enforce_timeout);
-        const auto& tool = local_tools_.get(name);
+        const auto& tool = local_tools_.get(name, version);
+        auto result_json = tool.invoke(args, enforce_timeout);
 
         // Convert to CallToolResult
         client::CallToolResult result;
@@ -284,15 +306,17 @@ client::CallToolResult ProxyApp::invoke_tool(const std::string& name, const Json
 
     // Try remote
     auto client = client_factory_();
-    return client.call_tool(name, args, std::nullopt, std::chrono::milliseconds{0}, nullptr, false);
+    return client.call_tool(name, args, std::nullopt, std::chrono::milliseconds{0}, nullptr, false,
+                            std::move(version));
 }
 
-client::ReadResourceResult ProxyApp::read_resource(const std::string& uri) const
+client::ReadResourceResult ProxyApp::read_resource(const std::string& uri,
+                                                   util::versions::Pin pin) const
 {
     // Try local first
     try
     {
-        auto content = local_resources_.read(uri);
+        auto content = local_resources_.read(uri, Json::object(), {}, pin);
 
         // Convert to ReadResourceResult
         client::ReadResourceResult result;
@@ -345,15 +369,19 @@ client::ReadResourceResult ProxyApp::read_resource(const std::string& uri) const
 
     // Try remote
     auto client = client_factory_();
+    if (pin)
+        return client.read_resource_mcp(uri, client::CacheMode::Bypass,
+                                        Json{{"fastmcp", {{"version", *pin}}}});
     return client.read_resource_mcp(uri);
 }
 
-client::GetPromptResult ProxyApp::get_prompt(const std::string& name, const Json& args) const
+client::GetPromptResult ProxyApp::get_prompt(const std::string& name, const Json& args,
+                                             util::versions::Pin pin) const
 {
     // Try local first
     try
     {
-        auto messages = local_prompts_.render(name, args);
+        auto messages = local_prompts_.render(name, args, pin);
 
         // Convert to GetPromptResult
         client::GetPromptResult result;
@@ -361,7 +389,7 @@ client::GetPromptResult ProxyApp::get_prompt(const std::string& name, const Json
         // Try to get description
         try
         {
-            const auto& prompt = local_prompts_.get(name);
+            const auto& prompt = local_prompts_.get(name, pin);
             result.description = prompt.description;
         }
         catch (...)
@@ -373,9 +401,7 @@ client::GetPromptResult ProxyApp::get_prompt(const std::string& name, const Json
             client::PromptMessage pm;
             pm.role = (msg.role == "assistant") ? client::Role::Assistant : client::Role::User;
 
-            client::TextContent text;
-            text.text = msg.content;
-            pm.content.push_back(text);
+            pm.content.push_back(client::parse_content_block(msg.wire_content()));
 
             result.messages.push_back(pm);
         }
@@ -389,6 +415,8 @@ client::GetPromptResult ProxyApp::get_prompt(const std::string& name, const Json
 
     // Try remote
     auto client = client_factory_();
+    if (pin)
+        return client.get_prompt_mcp(name, args, Json{{"fastmcp", {{"version", *pin}}}});
     return client.get_prompt_mcp(name, args);
 }
 

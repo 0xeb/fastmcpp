@@ -221,6 +221,14 @@ CurlTransport::CurlTransport(std::pair<std::string, std::string> endpoint,
     ensure_global_init();
 }
 
+std::unique_ptr<ITransport> CurlTransport::new_session() const
+{
+    auto fresh = fresh_http_session<CurlTransport>();
+    fresh->set_timeouts(std::chrono::seconds(impl_->connect_timeout_s),
+                        std::chrono::seconds(impl_->total_timeout_s));
+    return fresh;
+}
+
 CurlTransport::~CurlTransport() = default;
 
 void CurlTransport::set_timeouts(std::chrono::seconds connect, std::chrono::seconds total)

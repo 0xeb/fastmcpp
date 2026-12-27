@@ -16,6 +16,7 @@
 #include "fastmcpp/types.hpp"
 #include "fastmcpp/util/json_schema.hpp"
 #include "fastmcpp/util/json_schema_type.hpp"
+#include "fastmcpp/util/versions.hpp"
 #include "fastmcpp/version.hpp"
 
 #include <algorithm>
@@ -59,6 +60,16 @@ class ITransport
 {
   public:
     virtual ~ITransport() = default;
+
+    /// HTTP transports return a fresh session. Other transports may share the connection.
+    virtual std::unique_ptr<ITransport> new_session() const
+    {
+        return {};
+    }
+    virtual void set_keep_alive(bool)
+    {
+        throw std::invalid_argument("keep_alive is only supported for stdio transports");
+    }
 
     /// Send a request and receive a response
     /// @param route The MCP method (e.g., "tools/list", "tools/call")
@@ -320,6 +331,9 @@ struct CallToolOptions
     /// Progress callback (called during long-running operations)
     std::function<void(float progress, std::optional<float> total, const std::string& message)>
         progress_handler;
+
+    /// Request a specific implementation without changing the tool arguments.
+    std::optional<std::string> version;
 };
 
 // ============================================================================
@@ -358,10 +372,16 @@ class Client
 
   public:
     Client() : callbacks_(std::make_shared<CallbackState>()) {}
-    explicit Client(std::unique_ptr<ITransport> t)
+    explicit Client(std::unique_ptr<ITransport> t, std::optional<bool> keep_alive = std::nullopt)
         : transport_(std::shared_ptr<ITransport>(std::move(t))),
           callbacks_(std::make_shared<CallbackState>())
     {
+        if (keep_alive)
+        {
+            if (!transport_)
+                throw std::invalid_argument("keep_alive requires a stdio transport");
+            transport_->set_keep_alive(*keep_alive);
+        }
         configure_transport_callbacks();
     }
 
@@ -465,6 +485,15 @@ class Client
         auto propagated_meta = telemetry::inject_trace_context(options.meta);
         if (propagated_meta)
             payload["_meta"] = *propagated_meta;
+        auto version = options.version;
+        if (version)
+            payload["_meta"]["fastmcp"]["version"] = *version;
+        else if (propagated_meta && propagated_meta->contains("fastmcp"))
+        {
+            const auto& meta = propagated_meta->at("fastmcp");
+            if (meta.contains("version") && meta["version"].is_string())
+                version = meta["version"].get<std::string>();
+        }
 
         if (options.progress_handler)
             options.progress_handler(0.0f, std::nullopt, "request started");
@@ -622,6 +651,11 @@ class Client
         if (options.progress_handler)
             options.progress_handler(1.0f, std::nullopt, "request finished");
 
+        if (version)
+        {
+            const auto schema = listed_schema(name, version);
+            return parse_call_tool_result(response, name, &schema);
+        }
         return parse_call_tool_result(response, name);
     }
 
@@ -632,6 +666,7 @@ class Client
     /// @param timeout Optional request timeout
     /// @param progress_handler Optional progress callback
     /// @param raise_on_error Throw if tool responds with isError=true
+    /// @param version Override the requested version in metadata
     /// @return CallToolResult
     CallToolResult
     call_tool(const std::string& name, const fastmcpp::Json& arguments,
@@ -639,10 +674,10 @@ class Client
               std::chrono::milliseconds timeout = std::chrono::milliseconds{0},
               const std::function<void(float, std::optional<float>, const std::string&)>&
                   progress_handler = nullptr,
-              bool raise_on_error = true)
+              bool raise_on_error = true, std::optional<std::string> version = std::nullopt)
     {
-
         CallToolOptions opts;
+        opts.version = std::move(version);
         opts.timeout = timeout;
         opts.meta = meta;
         opts.progress_handler = progress_handler;
@@ -680,7 +715,8 @@ class Client
     /// the call synchronously yields a handle wrapping the immediate result.
     /// @param ttl_ms Handshake era only: how long to keep results (server hint).
     std::shared_ptr<ToolTask> call_tool_task(const std::string& name,
-                                             const fastmcpp::Json& arguments, int ttl_ms = 60000);
+                                             const fastmcpp::Json& arguments, int ttl_ms = 60000,
+                                             std::optional<std::string> version = std::nullopt);
 
     /// Query status of a background task via MCP 'tasks/get'.
     /// @throws fastmcpp::Error if server does not support tasks or returns error
@@ -783,15 +819,17 @@ class Client
 
     /// Read a resource by URI
     ReadResourceResult read_resource_mcp(const std::string& uri,
-                                         CacheMode cache_mode = CacheMode::Use)
+                                         CacheMode cache_mode = CacheMode::Use,
+                                         std::optional<fastmcpp::Json> meta = std::nullopt)
     {
         auto span = telemetry::client_span("resource " + uri, "resources/read", uri,
                                            transport_session_id());
         fastmcpp::Json payload = {{"uri", uri}};
-        auto propagated_meta = telemetry::inject_trace_context(std::nullopt);
+        auto propagated_meta = telemetry::inject_trace_context(meta);
         if (propagated_meta)
             payload["_meta"] = *propagated_meta;
-        auto response = cacheable_call("resources/read", payload, uri, cache_mode);
+        auto response =
+            cacheable_call("resources/read", payload, uri, meta ? CacheMode::Bypass : cache_mode);
         response = resolve_input_required(
             std::move(response), [this](const fastmcpp::Json& retry_payload)
             { return call("resources/read", retry_payload); }, payload);
@@ -850,7 +888,8 @@ class Client
 
     /// Get a prompt by name with optional arguments
     GetPromptResult get_prompt_mcp(const std::string& name,
-                                   const fastmcpp::Json& arguments = fastmcpp::Json::object())
+                                   const fastmcpp::Json& arguments = fastmcpp::Json::object(),
+                                   std::optional<fastmcpp::Json> meta = std::nullopt)
     {
         auto span =
             telemetry::client_span("prompt " + name, "prompts/get", name, transport_session_id());
@@ -867,7 +906,7 @@ class Client
             payload["arguments"] = stringArgs;
         }
 
-        auto propagated_meta = telemetry::inject_trace_context(std::nullopt);
+        auto propagated_meta = telemetry::inject_trace_context(meta);
         if (propagated_meta)
             payload["_meta"] = *propagated_meta;
 
@@ -1374,12 +1413,20 @@ class Client
         throw fastmcpp::Error("Unsupported notification method: " + method);
     }
 
-    /// Create a new client that reuses the same transport
+    /// Create a new client with an independent HTTP session
     Client new_client() const
     {
         if (!transport_)
             throw fastmcpp::Error("Cannot clone client without transport");
-        return Client(transport_, callbacks_, true);
+        if (auto session = transport_->new_session())
+            return Client(std::move(session), callbacks_, true);
+        // A shared transport is already bound to the original protocol era.
+        Client clone(transport_, callbacks_, true);
+        clone.protocol_version_ = protocol_version_;
+        clone.negotiated_ = negotiated_;
+        clone.modern_ = modern_;
+        clone.modern_version_ = modern_version_;
+        return clone;
     }
 
     /// Alias for new_client()
@@ -1712,6 +1759,7 @@ class Client
 
     std::shared_ptr<CallbackState> callbacks_;
     std::unordered_map<std::string, fastmcpp::Json> tool_output_schemas_;
+    std::unordered_map<std::string, std::optional<std::string>> listed_tool_versions_;
     struct ExtensionState
     {
         std::mutex mutex;
@@ -1721,23 +1769,36 @@ class Client
     /// Per listed tool: argument path -> x-mcp-header token (2026-07-28).
     std::unordered_map<std::string, mcp::XMcpHeaderMap> tool_header_maps_;
 
+    std::optional<fastmcpp::Json> listed_schema(const std::string& name,
+                                                const std::optional<std::string>& version) const
+    {
+        const auto listed = listed_tool_versions_.find(name);
+        const auto schema = tool_output_schemas_.find(name);
+        if (schema == tool_output_schemas_.end() || listed == listed_tool_versions_.end() ||
+            (version && util::versions::compare(version, listed->second) != 0))
+            return std::nullopt;
+        return schema->second;
+    }
+
     /// On a 2026-07-28 connection drop tools whose x-mcp-header annotations
     /// are invalid, as the spec requires, and record each kept tool's header
     /// map so tools/call can mirror its arguments. A @p complete listing
     /// (one uncursored page) forgets the maps of tools it no longer lists.
     void absorb_tool_listing(ListToolsResult& result, bool complete)
     {
-        if (!modern_)
-            return;
         std::vector<ToolInfo> kept;
         for (auto& tool : result.tools)
         {
-            if (mcp::find_invalid_x_mcp_header(tool.inputSchema))
+            if (modern_ && mcp::find_invalid_x_mcp_header(tool.inputSchema))
             {
                 tool_header_maps_.erase(tool.name);
                 continue;
             }
-            tool_header_maps_[tool.name] = mcp::x_mcp_header_map(tool.inputSchema);
+            listed_tool_versions_[tool.name] = tool.version;
+            if (!tool.outputSchema)
+                tool_output_schemas_.erase(tool.name);
+            if (modern_)
+                tool_header_maps_[tool.name] = mcp::x_mcp_header_map(tool.inputSchema);
             kept.push_back(std::move(tool));
         }
         result.tools = std::move(kept);
@@ -1746,6 +1807,8 @@ class Client
             std::unordered_set<std::string> names;
             for (const auto& tool : result.tools)
                 names.insert(tool.name);
+            for (auto it = listed_tool_versions_.begin(); it != listed_tool_versions_.end();)
+                it = names.count(it->first) ? std::next(it) : listed_tool_versions_.erase(it);
             for (auto it = tool_header_maps_.begin(); it != tool_header_maps_.end();)
                 it = names.count(it->first) ? std::next(it) : tool_header_maps_.erase(it);
         }
@@ -2243,8 +2306,9 @@ class Client
         return result;
     }
 
-    CallToolResult parse_call_tool_result(const fastmcpp::Json& response,
-                                          const std::string& tool_name)
+    CallToolResult
+    parse_call_tool_result(const fastmcpp::Json& response, const std::string& tool_name,
+                           const std::optional<fastmcpp::Json>* task_schema = nullptr)
     {
         const auto& body = unwrap_rpc_result(response);
 
@@ -2267,20 +2331,23 @@ class Client
             result.structuredContent = body["structuredContent"];
             // Provide a convenient typed data view
             auto structured = *result.structuredContent;
-            auto it = tool_output_schemas_.find(tool_name);
+            const auto it = tool_output_schemas_.find(tool_name);
+            const fastmcpp::Json* schema = it != tool_output_schemas_.end() ? &it->second : nullptr;
+            if (task_schema)
+                schema = *task_schema && !result.isError ? &task_schema->value() : nullptr;
             bool wrap_result = false;
             bool has_schema = false;
             fastmcpp::Json target_schema;
-            if (it != tool_output_schemas_.end())
+            if (schema)
             {
                 try
                 {
-                    fastmcpp::util::schema::validate(it->second, structured);
-                    wrap_result = it->second.value("x-fastmcp-wrap-result", false);
-                    target_schema = wrap_result && it->second.contains("properties") &&
-                                            it->second["properties"].contains("result")
-                                        ? it->second["properties"]["result"]
-                                        : it->second;
+                    fastmcpp::util::schema::validate(*schema, structured);
+                    wrap_result = schema->value("x-fastmcp-wrap-result", false);
+                    target_schema = wrap_result && schema->contains("properties") &&
+                                            (*schema)["properties"].contains("result")
+                                        ? (*schema)["properties"]["result"]
+                                        : *schema;
                     has_schema = true;
                 }
                 catch (const std::exception& e)
@@ -2292,15 +2359,15 @@ class Client
             if (wrap_result && structured.contains("result"))
             {
                 result.data =
-                    coerce_to_schema(it->second["properties"]["result"], structured["result"]);
+                    coerce_to_schema((*schema)["properties"]["result"], structured["result"]);
             }
             else if (structured.contains("result"))
             {
-                if (it != tool_output_schemas_.end() && it->second.contains("properties") &&
-                    it->second["properties"].contains("result"))
+                if (schema && schema->contains("properties") &&
+                    (*schema)["properties"].contains("result"))
                 {
                     result.data =
-                        coerce_to_schema(it->second["properties"]["result"], structured["result"]);
+                        coerce_to_schema((*schema)["properties"]["result"], structured["result"]);
                 }
                 else
                 {
@@ -2309,8 +2376,8 @@ class Client
             }
             else
             {
-                if (it != tool_output_schemas_.end())
-                    result.data = coerce_to_schema(it->second, structured);
+                if (schema)
+                    result.data = coerce_to_schema(*schema, structured);
                 else
                     result.data = structured;
             }
@@ -2357,43 +2424,8 @@ class Client
         const auto& body = unwrap_rpc_result(response);
         ListResourceTemplatesResult result;
         if (body.contains("resourceTemplates"))
-        {
             for (const auto& r : body["resourceTemplates"])
-            {
-                ResourceTemplate rt;
-                rt.uriTemplate = r.at("uriTemplate").get<std::string>();
-                rt.name = r.at("name").get<std::string>();
-                if (r.contains("description"))
-                    rt.description = r["description"].get<std::string>();
-                if (r.contains("mimeType"))
-                    rt.mimeType = r["mimeType"].get<std::string>();
-                if (r.contains("annotations"))
-                    rt.annotations = r["annotations"];
-                if (r.contains("title"))
-                    rt.title = r["title"].get<std::string>();
-                if (r.contains("icons"))
-                {
-                    std::vector<fastmcpp::Icon> icons;
-                    for (const auto& icon : r["icons"])
-                    {
-                        fastmcpp::Icon i;
-                        i.src = icon.at("src").get<std::string>();
-                        if (icon.contains("mimeType"))
-                            i.mime_type = icon["mimeType"].get<std::string>();
-                        if (icon.contains("sizes"))
-                        {
-                            std::vector<std::string> sizes;
-                            for (const auto& s : icon["sizes"])
-                                sizes.push_back(s.get<std::string>());
-                            i.sizes = sizes;
-                        }
-                        icons.push_back(i);
-                    }
-                    rt.icons = icons;
-                }
-                result.resourceTemplates.push_back(rt);
-            }
-        }
+                result.resourceTemplates.push_back(r.get<ResourceTemplate>());
         if (body.contains("nextCursor"))
             result.nextCursor = body["nextCursor"].get<std::string>();
         if (body.contains("_meta"))
@@ -2519,6 +2551,10 @@ class Client
         {
             result.serverInfo.name = body["serverInfo"].value("name", "unknown");
             result.serverInfo.version = body["serverInfo"].value("version", "unknown");
+            if (body["serverInfo"].contains("description") &&
+                body["serverInfo"]["description"].is_string())
+                result.serverInfo.description =
+                    body["serverInfo"]["description"].get<std::string>();
         }
 
         if (body.contains("instructions"))
@@ -2546,12 +2582,14 @@ class ToolTask
 {
   public:
     ToolTask(Client* client, std::string task_id, std::string tool_name,
-             std::optional<CallToolResult> immediate_result, bool modern = false)
+             std::optional<CallToolResult> immediate_result, bool modern = false,
+             std::optional<std::string> version = std::nullopt)
         : client_(client), tool_name_(std::move(tool_name)),
           immediate_result_(std::move(immediate_result)), modern_(modern)
     {
         if (!client_)
             throw fastmcpp::Error("ToolTask requires non-null client");
+        task_schema_ = client_->listed_schema(tool_name_, version);
 
         if (!task_id.empty())
         {
@@ -2675,8 +2713,12 @@ class ToolTask
                 throw fastmcpp::Error(msg);
             };
             fastmcpp::Json final_task = client_->drive_task_to_terminal(task_id_, std::nullopt);
+            const auto outcome = Client::task_outcome(final_task);
+            if (task_schema_ && !outcome.value("isError", false) &&
+                !outcome.contains("structuredContent"))
+                throw fastmcpp::ValidationError("Task result is missing structured content");
             CallToolResult res =
-                client_->parse_call_tool_result(Client::task_outcome(final_task), tool_name_);
+                client_->parse_call_tool_result(outcome, tool_name_, &task_schema_);
             if (res.structuredContent)
                 res.data = res.structuredContent;
             if (res.isError && raise_on_error)
@@ -2694,7 +2736,7 @@ class ToolTask
 
         // Retrieve raw result via tasks/result and parse like tools/call
         fastmcpp::Json raw = client_->get_task_result_raw(task_id_);
-        CallToolResult res = client_->parse_call_tool_result(raw, tool_name_);
+        CallToolResult res = client_->parse_call_tool_result(raw, tool_name_, &task_schema_);
         if (res.structuredContent)
             res.data = res.structuredContent;
 
@@ -2717,17 +2759,21 @@ class ToolTask
     std::string task_id_;
     std::string tool_name_;
     std::optional<CallToolResult> immediate_result_;
+    std::optional<fastmcpp::Json> task_schema_;
     bool modern_{false};
 
     inline static std::atomic<uint64_t> next_synthetic_id_{0};
 };
 
 inline std::shared_ptr<ToolTask> Client::call_tool_task(const std::string& name,
-                                                        const fastmcpp::Json& arguments, int ttl_ms)
+                                                        const fastmcpp::Json& arguments, int ttl_ms,
+                                                        std::optional<std::string> version)
 {
     if (modern_)
     {
         fastmcpp::Json payload = {{"name", name}, {"arguments", arguments}};
+        if (version)
+            payload["_meta"]["fastmcp"]["version"] = *version;
         fastmcpp::Json response;
         {
             RequestHeaderScope scope(tool_param_headers(name, arguments));
@@ -2737,7 +2783,7 @@ inline std::shared_ptr<ToolTask> Client::call_tool_task(const std::string& name,
         if (body.is_object() && body.value("resultType", std::string()) == "task" &&
             body.contains("taskId") && body["taskId"].is_string())
             return std::make_shared<ToolTask>(this, body["taskId"].get<std::string>(), name,
-                                              std::nullopt, true);
+                                              std::nullopt, true, version);
         (void)unwrap_rpc_result(response);
         throw fastmcpp::Error("Tool '" + name +
                               "' did not run as a task: the server returned a result instead of "
@@ -2749,6 +2795,7 @@ inline std::shared_ptr<ToolTask> Client::call_tool_task(const std::string& name,
     opts.timeout = std::chrono::milliseconds{0};
     opts.progress_handler = nullptr;
 
+    opts.version = version;
     // Attach task metadata in _meta
     fastmcpp::Json task_meta = {{"ttl", ttl_ms}};
     opts.meta = fastmcpp::Json{{"modelcontextprotocol.io/task", std::move(task_meta)}};
@@ -2762,7 +2809,8 @@ inline std::shared_ptr<ToolTask> Client::call_tool_task(const std::string& name,
         if (task_obj.contains("taskId"))
         {
             std::string task_id = task_obj["taskId"].get<std::string>();
-            return std::make_shared<ToolTask>(this, std::move(task_id), name, std::nullopt);
+            return std::make_shared<ToolTask>(this, std::move(task_id), name, std::nullopt, false,
+                                              version);
         }
     }
 

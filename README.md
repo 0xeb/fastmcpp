@@ -14,8 +14,56 @@
 fastmcpp is a C++ port of [fastmcp](https://github.com/PrefectHQ/fastmcp): MCP servers and clients
 with tools, resources, prompts, providers and middleware, over STDIO, HTTP/SSE and Streamable HTTP.
 
-**Version:** 4.2.6.11. The first three numbers are the fastmcp release it matches; the fourth is a
+**Version:** 4.2.11.0. The first three numbers are the fastmcp release it matches; the fourth is a
 fastmcpp-only fix on top.
+
+## Changes in 4.2.11
+
+HTTP servers now check Host and Origin by default on loopback. For reverse proxies, configure
+trusted hosts and origins with `FASTMCPP_HTTP_ALLOWED_HOSTS` and `FASTMCPP_HTTP_ALLOWED_ORIGINS`.
+Call `set_max_request_body_size(bytes)` before starting a server to change the default 4 MiB
+limit across routes. HTTP client clones open independent sessions.
+
+Set `app.set_description("...")` to describe a server to clients. To receive feedback, include
+`fastmcpp/tools/feedback.hpp` and register `tools::create_feedback_tool(handler)` with
+`app.tools().register_tool(...)`. The handler receives a `const tools::FeedbackReport&`.
+Multiple `FastMCP::LifespanGuard` instances share startup and tear down after the last guard exits.
+
+### Component versions
+
+Set `ToolOptions::version` on each registration to keep multiple implementations of a
+tool. Resources, templates and prompts support versions too. Use only versioned or
+only unversioned registrations for each name. Clients see the highest permitted version
+and the available choices in `_meta.fastmcp.versions`.
+
+```cpp
+fastmcpp::client::CallToolOptions options;
+options.version = "1.0";
+auto result = client.call_tool_mcp("convert", {{"value", 42}}, options);
+```
+
+The CLI accepts `fastmcpp call convert --version 1.0` with the usual connection options.
+Remove an exact registration with `app.remove_tool("convert", "1.0")`. Omitting the version
+removes every registration for that name.
+
+### Server operation
+
+- Long-running tools can poll `fastmcpp::server::cancel_requested()` at safe points.
+  Cancellation is cooperative. Sessionless HTTP does not accept cancellation by request ID.
+- HTTP, SSE and Streamable HTTP wrappers accept already listening TCP sockets through
+  `start_on_sockets({socket})`. A successful call transfers ownership. The caller keeps
+  ownership if startup fails.
+- Set `FASTMCPP_ENABLE_REDIS=ON` for Redis URLs with libcurl, or supply a command callback.
+  Include `fastmcpp/server/redis_events.hpp` and set `EventsExtension::Options::log` to a
+  `std::shared_ptr<RedisEventLog>` for shared events, positions and leases.
+  `TasksExtensionOptions::redis_url` shares task status, results and cancellation.
+  Use a separate Redis namespace per application. Execution and input handling stay
+  with the originating server. Another server cannot replay interrupted callbacks.
+- `fastmcpp python <arguments>` explicitly runs the installed Python FastMCP CLI in
+  isolated mode with inherited standard streams. Set `FASTMCPP_PYTHON` to the interpreter
+  in an environment with FastMCP installed. The default is `python`. Run
+  `fastmcpp python --help` to see the commands available in that environment.
+  Native commands do not require this adapter.
 
 ## Features
 
@@ -40,7 +88,7 @@ fastmcpp-only fix on top.
 - `MCPConfig` (`mcpServers` files): stdio and remote servers, tool transforms and tag filters,
   `ClientGroup` from a config.
 - Client auth: bearer token, OAuth (discovery, dynamic registration, PKCE, refresh), client
-  credentials and `private_key_jwt` (RFC 7523).
+  credentials, JWT bearer grants and `private_key_jwt` (RFC 7523).
 - Server auth: JWT, introspection and static-token verifiers, protected resource metadata,
   `MultiAuth`, and per-component authorization (`require_scopes`, `restrict_tag`,
   `require_roles`, `AuthMiddleware`).
@@ -52,11 +100,11 @@ fastmcpp-only fix on top.
   refresh and revocation, and an encrypted state directory shared with Python fastmcp.
 - Ready-made providers: GitHub, Google, Microsoft Entra ID (with B2C and On-Behalf-Of), Auth0,
   AWS Cognito, Discord, Hugging Face, Clerk, WorkOS / AuthKit, Keycloak, Supabase, Scalekit,
-  PropelAuth, Descope and OCI.
+  PropelAuth, Descope, OCI and Authplane.
 - Apps (MCP Apps, `io.modelcontextprotocol/ui`): `FastMCPApp` providers, a Prefab UI builder,
   the built-in Approval, Choice, FormInput and FileUpload apps, and Prefab renderer resources.
 - Events (`io.modelcontextprotocol/events`, sessionless protocol): event types with poll and push
-  delivery, in-memory event log, custom readers, and a client with resumable subscriptions.
+  delivery, signed webhooks, an in-memory event log, event sources and resumable subscriptions.
   Tool arguments marked `x-mcp-header` travel as `Mcp-Param-*` headers and are checked.
 - `fastmcpp` command-line tool: discover, list and call servers; install server configs; create
   and validate CIMD documents (`fastmcpp auth cimd`); list and watch events (`fastmcpp events`).
@@ -285,7 +333,7 @@ home directory (`FASTMCPP_HOME` to move it) unless `client_storage` names anothe
   Malformed JSON-RPC messages are answered `-32600 Invalid Request`.
 - **Component metadata** is in `_meta.fastmcp` (`tags`, `version`). fastmcp 4 servers list static
   resources with a trailing slash (`file://readme.txt/`); read them by the listed URI.
-- **Host/Origin protection** (DNS rebinding) for the HTTP servers is off by default. Enable it with
+- **Host/Origin protection** (DNS rebinding) uses auto mode by default. Configure it with
   `set_host_origin_guard(...)` or `FASTMCPP_HTTP_HOST_ORIGIN_PROTECTION=auto|strict`, adding hosts
   and origins with `FASTMCPP_HTTP_ALLOWED_HOSTS` / `FASTMCPP_HTTP_ALLOWED_ORIGINS`.
 

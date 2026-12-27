@@ -190,6 +190,14 @@ WinHttpTransport::WinHttpTransport(std::pair<std::string, std::string> endpoint,
                          static_cast<int>(impl_->read_timeout_ms));
 }
 
+std::unique_ptr<ITransport> WinHttpTransport::new_session() const
+{
+    auto fresh = fresh_http_session<WinHttpTransport>();
+    fresh->set_timeouts(std::chrono::seconds(impl_->connect_timeout_ms / 1000),
+                        std::chrono::seconds(impl_->read_timeout_ms / 1000));
+    return fresh;
+}
+
 WinHttpTransport::~WinHttpTransport() = default;
 
 void WinHttpTransport::set_timeouts(std::chrono::seconds connect, std::chrono::seconds read)

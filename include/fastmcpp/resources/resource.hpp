@@ -46,6 +46,7 @@ struct Resource
     fastmcpp::Id id;
     Kind kind{Kind::Unknown};
     fastmcpp::Json metadata;
+    std::vector<std::string> available_versions;
 };
 
 } // namespace fastmcpp::resources

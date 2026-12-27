@@ -3,14 +3,18 @@
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/mcp/dual_era.hpp"
 #include "fastmcpp/protocol.hpp"
+#include "fastmcpp/server/auth_context.hpp"
 #include "fastmcpp/server/request_notifications.hpp"
 #include "fastmcpp/server/subscriptions.hpp"
 #include "fastmcpp/telemetry.hpp"
 #include "fastmcpp/util/json.hpp"
+#include "running_calls.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -80,7 +84,10 @@ std::optional<TaskNotificationInfo> extract_task_notification_info(const fastmcp
 }
 } // namespace
 
-StdioServerWrapper::StdioServerWrapper(McpHandler handler) : handler_(std::move(handler)) {}
+StdioServerWrapper::StdioServerWrapper(McpHandler handler)
+    : handler_(std::move(handler)), running_calls_(std::make_shared<detail::RunningCalls>())
+{
+}
 
 fastmcpp::Json StdioServerWrapper::dispatch(const fastmcpp::Json& request)
 {
@@ -98,6 +105,8 @@ fastmcpp::Json StdioServerWrapper::dispatch(const fastmcpp::Json& request)
 
     // Notifications a request sends go out on stdout ahead of its reply.
     auto notifier = std::make_shared<RequestNotifier>();
+    if (auto outer = current_request_notifier())
+        notifier->cancellation = outer->cancellation;
     notifier->send = [this](const fastmcpp::Json& n) { write_line(n.dump()); };
     if (era_ == 2)
         notifier->min_log_level = requested_log_level(params);
@@ -225,54 +234,43 @@ StdioServerWrapper::~StdioServerWrapper()
 
 void StdioServerWrapper::run_loop()
 {
-    std::string line;
-
-    while (running_ && !stop_requested_ && std::getline(std::cin, line))
+    // Keep the reader available for cancellation while a tool runs. One
+    // ordered worker preserves initialization and ordinary dispatch order.
+    using Call = detail::RunningCalls::Call;
+    struct Work
     {
-        // Skip empty lines
-        if (line.empty())
-            continue;
-
-        try
+        Json request;
+        std::unique_ptr<Call> call;
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Work> queue;
+    bool finished = false;
+    auto process = [this](Work work)
+    {
+        const auto& request = work.request;
+        const bool notification = !request.contains("id") || request["id"].is_null();
+        if (notification)
         {
-            fastmcpp::Json request;
-            try
-            {
-                request = fastmcpp::util::json::parse(line);
-            }
-            catch (const std::exception&)
-            {
-                write_line(
-                    mcp::make_error_response(nullptr, mcp::kParseError, "Parse error").dump());
-                continue;
-            }
-
-            if (auto invalid = mcp::invalid_request_response(request))
-            {
-                write_line(invalid->dump());
-                continue;
-            }
-
-            // JSON-RPC notifications (missing/null id) must not receive responses.
-            const bool is_notification = !request.contains("id") || request["id"].is_null();
-            if (is_notification)
-            {
-                if (cancel_listen_stream(request))
-                    continue;
+            if (!cancel_listen_stream(request))
                 try
                 {
-                    (void)dispatch(request); // process side effects only
+                    (void)dispatch(request);
                 }
                 catch (...)
                 {
-                    // Ignore notification errors by design.
+                    // Notifications have no error response.
                 }
-                continue;
-            }
+            return;
+        }
 
-            // Process with handler
-            auto response = dispatch(request);
-
+        try
+        {
+            auto result = work.call->run(std::make_shared<RequestNotifier>(),
+                                         [&] { return dispatch(request); });
+            if (!result)
+                return;
+            auto response = std::move(*result);
             if (auto info = extract_task_notification_info(response))
             {
                 fastmcpp::Json created_meta = {{"modelcontextprotocol.io/related-task",
@@ -308,7 +306,7 @@ void StdioServerWrapper::run_loop()
             if (auto stream = claim_listen_stream(response))
             {
                 serve_listen_stream(std::move(stream));
-                continue;
+                return;
             }
 
             // Write JSON-RPC response to stdout (line-delimited)
@@ -316,56 +314,90 @@ void StdioServerWrapper::run_loop()
         }
         catch (const fastmcpp::NotFoundError& e)
         {
-            // Method/tool not found → -32601
-            fastmcpp::Json error_response;
-            error_response["jsonrpc"] = "2.0";
-            try
-            {
-                auto request = fastmcpp::util::json::parse(line);
-                if (request.contains("id") && !request["id"].is_null())
-                    error_response["id"] = request["id"];
-            }
-            catch (...)
-            {
-            }
-            error_response["error"] = {{"code", -32601}, {"message", std::string(e.what())}};
-            write_line(error_response.dump());
+            write_line(mcp::make_error_response(request["id"], -32601, e.what()).dump());
         }
         catch (const fastmcpp::ValidationError& e)
         {
-            // Invalid params → -32602
-            fastmcpp::Json error_response;
-            error_response["jsonrpc"] = "2.0";
-            try
-            {
-                auto request = fastmcpp::util::json::parse(line);
-                if (request.contains("id") && !request["id"].is_null())
-                    error_response["id"] = request["id"];
-            }
-            catch (...)
-            {
-            }
-            error_response["error"] = {{"code", -32602}, {"message", std::string(e.what())}};
-            write_line(error_response.dump());
+            write_line(mcp::make_error_response(request["id"], -32602, e.what()).dump());
         }
         catch (const std::exception& e)
         {
-            // Internal error → -32603
-            fastmcpp::Json error_response;
-            error_response["jsonrpc"] = "2.0";
+            write_line(mcp::make_error_response(request["id"], -32603, e.what()).dump());
+        }
+    };
+
+    std::thread worker(
+        [&, token = current_access_token_handle()]
+        {
+            AccessTokenScope access_scope(token);
+            for (;;)
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return finished || !queue.empty(); });
+                if (queue.empty())
+                    return;
+                auto work = std::move(queue.front());
+                queue.pop_front();
+                lock.unlock();
+                process(std::move(work));
+            }
+        });
+
+    std::string line;
+    try
+    {
+        while (running_ && !stop_requested_ && std::getline(std::cin, line))
+        {
+            if (line.empty())
+                continue;
+            Json request;
             try
             {
-                auto request = fastmcpp::util::json::parse(line);
-                if (request.contains("id") && !request["id"].is_null())
-                    error_response["id"] = request["id"];
+                request = fastmcpp::util::json::parse(line);
             }
-            catch (...)
+            catch (const std::exception&)
             {
+                write_line(
+                    mcp::make_error_response(nullptr, mcp::kParseError, "Parse error").dump());
+                continue;
             }
-            error_response["error"] = {{"code", -32603}, {"message", std::string(e.what())}};
-            write_line(error_response.dump());
+            if (auto invalid = mcp::invalid_request_response(request))
+            {
+                write_line(invalid->dump());
+                continue;
+            }
+            if ((!request.contains("id") || request["id"].is_null()) &&
+                running_calls_->cancel({}, request))
+                continue;
+
+            // Bound read-ahead without blocking the reader behind the very
+            // request a following cancellation is intended to release.
+            std::unique_lock<std::mutex> lock(mutex);
+            if (queue.size() >= 128)
+            {
+                lock.unlock();
+                if (request.contains("id") && !request["id"].is_null())
+                    write_line(mcp::make_error_response(request["id"], -32603,
+                                                        "Server request queue is full")
+                                   .dump());
+                continue;
+            }
+            auto call = std::make_unique<Call>(*running_calls_, std::string{}, request);
+            queue.push_back({std::move(request), std::move(call)});
+            lock.unlock();
+            changed.notify_one();
         }
     }
+    catch (const std::exception&)
+    {
+        running_calls_->stop();
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        finished = true;
+    }
+    changed.notify_one();
+    worker.join();
 
     // Open listen streams end gracefully when the input closes or on stop().
     finish_listen_streams();
@@ -377,6 +409,9 @@ bool StdioServerWrapper::run()
     if (running_)
         return false;
 
+    if (thread_.joinable())
+        thread_.join();
+    running_calls_->start();
     running_ = true;
     stop_requested_ = false;
     run_loop();
@@ -389,6 +424,9 @@ bool StdioServerWrapper::start_async()
     if (running_)
         return false;
 
+    if (thread_.joinable())
+        thread_.join();
+    running_calls_->start();
     running_ = true;
     stop_requested_ = false;
 
@@ -399,10 +437,8 @@ bool StdioServerWrapper::start_async()
 
 void StdioServerWrapper::stop()
 {
-    if (!running_)
-        return;
-
     stop_requested_ = true;
+    running_calls_->stop();
 
     // If running in background thread, join it
     if (thread_.joinable())

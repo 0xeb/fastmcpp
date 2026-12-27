@@ -77,6 +77,8 @@ Json with_era(const Json& message, const char* era, const Json& private_meta = J
     // Server-private routing facts are set here, never taken from the client.
     for (auto it = params["_meta"].begin(); it != params["_meta"].end();)
         it = it.key().rfind("fastmcpp/", 0) == 0 ? params["_meta"].erase(it) : std::next(it);
+    if (std::string(era) == "modern")
+        params["_meta"].erase("session_id");
     params["_meta"][kEraMetaKey] = era;
     for (const auto& [key, value] : private_meta.items())
         params["_meta"][key] = value;
@@ -91,6 +93,9 @@ Json with_era(const Json& message, const char* era, const Json& private_meta = J
         Json& args = params["arguments"];
         if (!args.contains("_meta") || !args["_meta"].is_object())
             args["_meta"] = Json::object();
+        args["_meta"].erase("session_id");
+        args["_meta"].erase(kInputResponsesMetaKey);
+        args["_meta"].erase(kRequestStateMetaKey);
         args["_meta"][kEraMetaKey] = era;
         if (params["_meta"].contains(kProtocolVersionMetaKey))
             args["_meta"][kProtocolVersionMetaKey] = params["_meta"][kProtocolVersionMetaKey];

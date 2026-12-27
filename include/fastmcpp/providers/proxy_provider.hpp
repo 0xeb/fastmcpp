@@ -65,13 +65,20 @@ class ProxyProvider : public Provider, public skills::SkillSource
     std::vector<std::shared_ptr<server::ServerExtension>> required_extensions() const override;
 
     std::vector<tools::Tool> list_tools() const override;
+    std::vector<tools::Tool> list_tools_for_pin(const util::versions::Pin& pin) const override;
     std::optional<tools::Tool> get_tool(const std::string& name) const override;
     std::vector<resources::Resource> list_resources() const override;
+    std::vector<resources::Resource>
+    list_resources_for_pin(const util::versions::Pin& pin) const override;
     std::optional<resources::Resource> get_resource(const std::string& uri) const override;
     std::vector<resources::ResourceTemplate> list_resource_templates() const override;
+    std::vector<resources::ResourceTemplate>
+    list_resource_templates_for_pin(const util::versions::Pin& pin) const override;
     std::optional<resources::ResourceTemplate>
     get_resource_template(const std::string& uri) const override;
     std::vector<prompts::Prompt> list_prompts() const override;
+    std::vector<prompts::Prompt>
+    list_prompts_for_pin(const util::versions::Pin& pin) const override;
     std::optional<prompts::Prompt> get_prompt(const std::string& name) const override;
 
     // Skills source (only consulted when `skills` is set and no transform is added).

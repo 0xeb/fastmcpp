@@ -476,7 +476,7 @@ class JWTVerifier : public TokenVerifier
     explicit JWTVerifier(JWTVerifierOptions options);
     std::optional<AccessToken> verify_token(const std::string& token) override;
     /// verify_token's implementation.
-    std::optional<AccessToken> load_access_token(const std::string& token);
+    virtual std::optional<AccessToken> load_access_token(const std::string& token);
     Json source_descriptor() const override;
 
     const JWTVerifierOptions& options() const

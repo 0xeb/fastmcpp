@@ -123,6 +123,24 @@ class HttpRpcTransport : public ITransport,
     HttpRpcTransport(std::string base_url, std::string mcp_path,
                      std::unordered_map<std::string, std::string> headers, bool verify_ssl);
 
+    template <typename Backend>
+    std::unique_ptr<Backend> fresh_http_session() const
+    {
+        auto transport = std::make_unique<Backend>(base_url_ + mcp_path_, headers_, verify_ssl_);
+        transport->header_provider_ = header_provider_;
+        transport->auth_ = auth_;
+        return transport;
+    }
+
+    template <typename Backend>
+    std::unique_ptr<Backend> fresh_streamable_session() const
+    {
+        auto transport = std::make_unique<Backend>(base_url_, mcp_path_, headers_, verify_ssl_);
+        transport->header_provider_ = header_provider_;
+        transport->auth_ = auth_;
+        return transport;
+    }
+
     /// The one thing a backend must supply: move these bytes, return the reply.
     ///
     /// @param url  Origin to send to, "scheme://host:port". Changes across a

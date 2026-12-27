@@ -68,7 +68,8 @@ std::shared_ptr<const AccessToken> current_access_token_handle();
 
 /// `[client_id, issuer, subject]` as compact JSON, or nullopt when the
 /// request is unauthenticated. Two users of one client are distinct whenever
-/// the verifier supplies a subject.
+/// the verifier supplies a subject. Otherwise a fourth element, the SHA-256
+/// digest of the access token, keeps subjectless tokens isolated.
 std::optional<std::string> current_principal();
 
 } // namespace fastmcpp::server

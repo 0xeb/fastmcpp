@@ -100,7 +100,8 @@ std::string JWTIssuer::issue_access_token(const std::string& client_id,
 std::string JWTIssuer::issue_refresh_token(const std::string& client_id,
                                            const std::vector<std::string>& scopes,
                                            const std::string& jti, long long expires_in,
-                                           const std::optional<Json>& upstream_claims) const
+                                           const std::optional<Json>& upstream_claims,
+                                           const std::optional<std::string>& grant_id) const
 {
     const long long now = now_seconds();
     jose::OrderedJson payload{{"iss", issuer_},
@@ -111,6 +112,8 @@ std::string JWTIssuer::issue_refresh_token(const std::string& client_id,
                               {"iat", now},
                               {"jti", jti},
                               {"token_use", "refresh"}};
+    if (grant_id && !grant_id->empty())
+        payload["grant"] = *grant_id;
     if (upstream_claims && !upstream_claims->is_null() && !upstream_claims->empty())
         payload["upstream_claims"] = jose::OrderedJson::parse(upstream_claims->dump());
     return issue(payload);

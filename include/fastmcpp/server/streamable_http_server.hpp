@@ -5,6 +5,7 @@
 #include "fastmcpp/server/auth_context.hpp"
 #include "fastmcpp/server/event_store.hpp"
 #include "fastmcpp/server/host_origin_guard.hpp"
+#include "fastmcpp/server/http_socket.hpp"
 #include "fastmcpp/server/session.hpp"
 #include "fastmcpp/types.hpp"
 
@@ -24,6 +25,10 @@
 
 namespace fastmcpp::server
 {
+namespace detail
+{
+class RunningCalls;
+}
 
 class ServerStream;
 
@@ -82,10 +87,16 @@ class StreamableHttpServerWrapper
      * @return true if server started successfully
      */
     /// Enable the Host/Origin request guard (DNS-rebinding protection).
-    /// Call before start(). Default Off.
+    /// Call before starting. The default comes from the HTTP guard settings.
     void set_host_origin_guard(HostOriginGuardOptions options)
     {
         host_origin_guard_options_ = std::move(options);
+    }
+
+    /// Set before starting the server. Applies to all routes, including OAuth.
+    void set_max_request_body_size(std::size_t bytes)
+    {
+        max_request_body_size_ = bytes;
     }
 
     /// Protect multi-round-trip `requestState` with this policy instead of a
@@ -165,6 +176,14 @@ class StreamableHttpServerWrapper
 
     bool start();
 
+    /// Serve one or more already-listening IPv4/IPv6 TCP sockets. Supply
+    /// distinct, blocking handles. Success transfers ownership of all
+    /// handles to this wrapper, which closes them on stop() or destruction.
+    /// On failure the caller retains all handles. host() and port() describe
+    /// the first socket.
+    /// Each listener's Host/Origin guard uses its own bound address.
+    bool start_on_sockets(const std::vector<HttpSocket>& sockets);
+
     /**
      * Stop the server.
      *
@@ -197,7 +216,7 @@ class StreamableHttpServerWrapper
      */
     const std::string& host() const
     {
-        return host_;
+        return bound_host_.empty() ? host_ : bound_host_;
     }
 
     /**
@@ -236,7 +255,6 @@ class StreamableHttpServerWrapper
     }
 
   private:
-    void run_server();
     /// Serve one POST on the sessionless 2026-07-28 era: no Mcp-Session-Id,
     /// envelope ladder, table-mapped HTTP status.
     void handle_modern_post(const httplib::Request& req, httplib::Response& res);
@@ -254,17 +272,19 @@ class StreamableHttpServerWrapper
     /// Listen streams this server serves at once before refusing more.
     size_t max_listen_streams() const;
     std::string generate_session_id();
+    bool start_impl(const std::vector<HttpSocket>* sockets);
+    void configure(httplib::Server& server, const std::string& host,
+                   const auth::HttpAuth& prepared);
     bool check_auth(const std::string& auth_header) const;
     void apply_additional_response_headers(httplib::Response& res) const;
 
     McpHandler handler_;
+    std::shared_ptr<detail::RunningCalls> running_calls_;
     std::shared_ptr<const mcp::RequestStateSecurity> request_state_security_;
     std::string host_;
+    std::string bound_host_;
+    std::size_t max_request_body_size_{4 * 1024 * 1024};
     HostOriginGuardOptions host_origin_guard_options_{default_host_origin_guard_options()};
-    /// Set by install_host_origin_guard(); rejects a guarded request once
-    /// httplib has read its body. See host_origin_guard.hpp for why the check
-    /// cannot live entirely in the pre-routing handler.
-    HostOriginRejecter host_origin_reject_{};
     int requested_port_;
     std::atomic<int> bound_port_ = 0;
     std::string mcp_path_;
@@ -273,8 +293,7 @@ class StreamableHttpServerWrapper
     std::shared_ptr<auth::RequireAuth> auth_gate_;
     std::unordered_map<std::string, std::string> response_headers_;
 
-    std::unique_ptr<httplib::Server> svr_;
-    std::thread thread_;
+    std::unique_ptr<detail::HttpListeners> listeners_;
     std::atomic<bool> running_{false};
 
     // Security limits

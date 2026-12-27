@@ -52,8 +52,15 @@ struct EmbeddedResourceContent
     std::optional<std::string> mimeType;
 };
 
+/// Preserve optional resource metadata alongside the URI and name.
+struct ResourceLinkContent
+{
+    fastmcpp::Json link;
+};
+
 /// Content block variant (matches mcp.types.ContentBlock)
-using ContentBlock = std::variant<TextContent, ImageContent, AudioContent, EmbeddedResourceContent>;
+using ContentBlock = std::variant<TextContent, ImageContent, AudioContent, EmbeddedResourceContent,
+                                  ResourceLinkContent>;
 
 // ============================================================================
 // Tool Types
@@ -156,6 +163,7 @@ struct ResourceTemplate
     std::optional<std::vector<fastmcpp::Icon>> icons; ///< Icons for UI display
     std::optional<fastmcpp::AppConfig> app;           ///< MCP Apps metadata (_meta.ui)
     std::optional<fastmcpp::Json> _meta;              ///< Protocol metadata
+    std::optional<std::string> version;
 };
 
 /// Text resource content
@@ -299,6 +307,7 @@ struct ServerInfo
 {
     std::string name;
     std::string version;
+    std::optional<std::string> description;
 };
 
 /// Result of initialize request
@@ -487,6 +496,8 @@ inline void to_json(fastmcpp::Json& j, const ResourceTemplate& t)
     if (t.icons)
         j["icons"] = *t.icons;
     fastmcpp::Json meta = t._meta && t._meta->is_object() ? *t._meta : fastmcpp::Json::object();
+    if (t.version)
+        meta["fastmcp"]["version"] = *t.version;
     if (t.app)
         meta["ui"] = *t.app;
     if (!meta.empty())
@@ -495,6 +506,7 @@ inline void to_json(fastmcpp::Json& j, const ResourceTemplate& t)
 
 inline void from_json(const fastmcpp::Json& j, ResourceTemplate& t)
 {
+    t.version = detail::component_version(j);
     t.uriTemplate = j.at("uriTemplate").get<std::string>();
     t.name = j.at("name").get<std::string>();
     if (j.contains("title"))
@@ -593,17 +605,13 @@ inline ContentBlock parse_content_block(const fastmcpp::Json& j)
 {
     std::string type = j.value("type", "text");
     if (type == "text")
-    {
         return j.get<TextContent>();
-    }
     else if (type == "image")
-    {
         return j.get<ImageContent>();
-    }
     else if (type == "audio")
-    {
         return j.get<AudioContent>();
-    }
+    else if (type == "resource_link")
+        return ResourceLinkContent{j};
     else if (type == "resource")
     {
         EmbeddedResourceContent c;

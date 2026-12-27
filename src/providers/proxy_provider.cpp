@@ -4,12 +4,14 @@
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/server/auth_context.hpp"
 #include "fastmcpp/server/authorization.hpp"
+#include "fastmcpp/server/request_scope.hpp"
 #include "fastmcpp/util/pagination.hpp"
 
 #include <algorithm>
 #include <iostream>
 #include <regex>
 #include <set>
+#include <sstream>
 
 namespace fastmcpp::providers
 {
@@ -91,6 +93,8 @@ Json call_result_json(const client::CallToolResult& result)
         else if (auto* audio = std::get_if<client::AudioContent>(&block))
             content.push_back(
                 Json{{"type", "audio"}, {"data", audio->data}, {"mimeType", audio->mimeType}});
+        else if (auto* link = std::get_if<client::ResourceLinkContent>(&block))
+            content.push_back(link->link);
         else if (auto* res = std::get_if<client::EmbeddedResourceContent>(&block))
         {
             Json resource = {{"uri", res->uri}};
@@ -117,11 +121,15 @@ std::vector<prompts::PromptMessage> to_messages(const client::GetPromptResult& r
     for (const auto& message : result.messages)
     {
         std::string text;
+        std::optional<Json> link;
         for (const auto& block : message.content)
             if (auto* t = std::get_if<client::TextContent>(&block))
                 text += t->text;
-        out.push_back(prompts::PromptMessage{
-            message.role == client::Role::Assistant ? "assistant" : "user", std::move(text)});
+            else if (auto* resource = std::get_if<client::ResourceLinkContent>(&block))
+                link = resource->link;
+        out.push_back(
+            prompts::PromptMessage{message.role == client::Role::Assistant ? "assistant" : "user",
+                                   std::move(text), std::move(link)});
     }
     return out;
 }
@@ -135,6 +143,44 @@ std::vector<std::string> tags_of(const std::optional<Json>& meta)
             if (t.is_string())
                 tags.push_back(t.get<std::string>());
     return tags;
+}
+
+std::optional<Json> forward_meta(const std::optional<std::string>& version)
+{
+    Json meta = Json::object();
+    if (auto scope = server::current_request_scope();
+        scope && scope->meta && scope->meta->is_object())
+        meta = *scope->meta;
+    for (const auto* key :
+         {"io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientInfo",
+          "io.modelcontextprotocol/clientCapabilities", "session_id", "client_extensions",
+          "fastmcpp/protocolEra", "fastmcpp/mcpNameHeader", "fastmcpp/httpHeaders",
+          "fastmcpp/negotiatedVersion"})
+        meta.erase(key);
+    if (version)
+    {
+        auto& data = meta["fastmcp"];
+        if (!data.is_object())
+            data = Json::object();
+        if (!data.contains("version"))
+            data["version"] = *version;
+    }
+    if (meta.empty())
+        return std::nullopt;
+    return meta;
+}
+
+bool has_dot_segment(const std::string& uri)
+{
+    std::istringstream path(uri.substr(0, uri.find_first_of("?#")));
+    std::string segment;
+    while (std::getline(path, segment, '/'))
+    {
+        const auto decoded = resources::url_decode(segment);
+        if (decoded == "." || decoded == "..")
+            return true;
+    }
+    return false;
 }
 
 /// Raw request through @p client, raising a JSON-RPC error as RpcError.
@@ -198,10 +244,12 @@ bool ProxyProvider::fresh(std::chrono::steady_clock::time_point at) const
 tools::Tool ProxyProvider::make_tool(const client::ToolInfo& info) const
 {
     const std::string name = info.name;
-    tools::Tool::Fn fn = [this, name](const Json& args) -> Json
+    tools::Tool::Fn fn = [this, name, version = info.version](const Json& args) -> Json
     {
         auto client = connect();
-        auto result = client.call_tool_mcp(name, args.is_object() ? args : Json::object());
+        client::CallToolOptions options;
+        options.meta = forward_meta(version);
+        auto result = client.call_tool_mcp(name, args.is_object() ? args : Json::object(), options);
         Json out = call_result_json(result);
         if (result.isError)
         {
@@ -251,10 +299,12 @@ resources::Resource ProxyProvider::make_resource(const client::ResourceInfo& inf
     res.tags = tags_of(info._meta);
     const std::string uri = info.uri;
     const auto mime = info.mimeType;
-    res.provider = [this, uri, mime](const Json&)
+    res.provider = [this, uri, mime, version = info.version](const Json&)
     {
         auto client = connect();
-        return to_content(uri, client.read_resource_mcp(uri), mime);
+        return to_content(
+            uri, client.read_resource_mcp(uri, client::CacheMode::Use, forward_meta(version)),
+            mime);
     };
     return res;
 }
@@ -264,6 +314,7 @@ resources::ResourceTemplate ProxyProvider::make_template(const client::ResourceT
     resources::ResourceTemplate templ;
     templ.uri_template = info.uriTemplate;
     templ.name = info.name;
+    templ.version = info.version;
     templ.description = info.description;
     templ.mime_type = info.mimeType;
     templ.title = info.title;
@@ -272,16 +323,18 @@ resources::ResourceTemplate ProxyProvider::make_template(const client::ResourceT
     templ.app = info.app;
     templ.parameters = info.parameters.value_or(Json::object());
     templ.tags = tags_of(info._meta);
-    // Proxied reads go to the backend with the URI the client asked for; the
-    // backend screens its own parameters.
-    templ.security = resources::kNoResourceSecurity;
+    templ.proxy = true;
     templ.parse();
     const auto mime = info.mimeType;
-    templ.provider = [this, mime](const Json& params)
+    templ.provider = [this, mime, version = info.version](const Json& params)
     {
-        const std::string uri = params.value("uri", std::string());
+        const std::string uri = params.at("uri").get<std::string>();
+        if (has_dot_segment(uri))
+            throw ResourceSecurityError("Unknown resource: '" + uri + "'");
         auto client = connect();
-        return to_content(uri, client.read_resource_mcp(uri), mime);
+        return to_content(
+            uri, client.read_resource_mcp(uri, client::CacheMode::Use, forward_meta(version)),
+            mime);
     };
     return templ;
 }
@@ -298,22 +351,36 @@ prompts::Prompt ProxyProvider::make_prompt(const client::PromptInfo& info) const
                 prompts::PromptArgument{arg.name, arg.description, arg.required});
     prompt.tags = tags_of(info._meta);
     const std::string name = info.name;
-    prompt.generator = [this, name](const Json& args)
+    prompt.generator = [this, name, version = info.version](const Json& args)
     {
         auto client = connect();
-        return to_messages(client.get_prompt_mcp(name, args.is_object() ? args : Json::object()));
+        return to_messages(client.get_prompt_mcp(name, args.is_object() ? args : Json::object(),
+                                                 forward_meta(version)));
     };
     return prompt;
 }
 
 std::vector<tools::Tool> ProxyProvider::list_tools() const
 {
+    return list_tools_for_pin({});
+}
+
+std::vector<tools::Tool> ProxyProvider::list_tools_for_pin(const util::versions::Pin& pin) const
+{
     std::vector<tools::Tool> out;
     try
     {
         auto client = connect();
         for (const auto& info : client.list_tools())
-            out.push_back(make_tool(info));
+        {
+            auto variant = util::versions::resolve_advertised(info, pin);
+            if (variant.version != info.version)
+            {
+                variant.outputSchema.reset();
+                variant.inputSchema = Json{{"type", "object"}};
+            }
+            out.push_back(make_tool(variant));
+        }
     }
     catch (const std::exception& e)
     {
@@ -325,6 +392,8 @@ std::vector<tools::Tool> ProxyProvider::list_tools() const
             return {};
         }
     }
+    if (pin)
+        return out;
     std::lock_guard<std::mutex> lock(mutex_);
     tools_ = {out, std::chrono::steady_clock::now(), true};
     return out;
@@ -344,19 +413,30 @@ std::optional<tools::Tool> ProxyProvider::get_tool(const std::string& name) cons
 {
     std::optional<tools::Tool> best;
     for (auto& tool : cached_tools())
-        if (tool.name() == name && (!best || tool.version() > best->version()))
+        if (tool.name() == name &&
+            (!best || util::versions::newer(tool.version(), best->version())))
             best = std::move(tool);
     return best;
 }
 
 std::vector<resources::Resource> ProxyProvider::list_resources() const
 {
+    return list_resources_for_pin(std::nullopt);
+}
+
+std::vector<resources::Resource>
+ProxyProvider::list_resources_for_pin(const util::versions::Pin& pin) const
+{
     std::vector<resources::Resource> out;
     try
     {
         auto client = connect();
         for (const auto& info : client.list_resources())
-            out.push_back(make_resource(info));
+        {
+            auto component = make_resource(util::versions::resolve_advertised(info, pin));
+            component.available_versions = util::versions::advertised_versions(info._meta);
+            out.push_back(std::move(component));
+        }
     }
     catch (const std::exception& e)
     {
@@ -369,6 +449,8 @@ std::vector<resources::Resource> ProxyProvider::list_resources() const
             return {};
         }
     }
+    if (pin)
+        return out;
     std::lock_guard<std::mutex> lock(mutex_);
     resources_ = {out, std::chrono::steady_clock::now(), true};
     return out;
@@ -394,12 +476,22 @@ std::optional<resources::Resource> ProxyProvider::get_resource(const std::string
 
 std::vector<resources::ResourceTemplate> ProxyProvider::list_resource_templates() const
 {
+    return list_resource_templates_for_pin(std::nullopt);
+}
+
+std::vector<resources::ResourceTemplate>
+ProxyProvider::list_resource_templates_for_pin(const util::versions::Pin& pin) const
+{
     std::vector<resources::ResourceTemplate> out;
     try
     {
         auto client = connect();
         for (const auto& info : client.list_resource_templates())
-            out.push_back(make_template(info));
+        {
+            auto component = make_template(util::versions::resolve_advertised(info, pin));
+            component.available_versions = util::versions::advertised_versions(info._meta);
+            out.push_back(std::move(component));
+        }
     }
     catch (const std::exception& e)
     {
@@ -412,6 +504,8 @@ std::vector<resources::ResourceTemplate> ProxyProvider::list_resource_templates(
             return {};
         }
     }
+    if (pin)
+        return out;
     std::lock_guard<std::mutex> lock(mutex_);
     templates_ = {out, std::chrono::steady_clock::now(), true};
     return out;
@@ -431,16 +525,9 @@ std::optional<resources::ResourceTemplate>
 ProxyProvider::get_resource_template(const std::string& uri) const
 {
     for (auto& templ : cached_templates())
-        if (templ.match(uri))
+        if (templ.forward_uri(uri))
         {
-            // The read forwards the exact URI the caller asked for.
-            auto inner = templ.provider;
-            templ.provider = [inner, uri](const Json& params)
-            {
-                Json with_uri = params.is_object() ? params : Json::object();
-                with_uri["uri"] = uri;
-                return inner(with_uri);
-            };
+            templ.bind_proxy_uri(uri);
             return templ;
         }
     return std::nullopt;
@@ -448,12 +535,22 @@ ProxyProvider::get_resource_template(const std::string& uri) const
 
 std::vector<prompts::Prompt> ProxyProvider::list_prompts() const
 {
+    return list_prompts_for_pin(std::nullopt);
+}
+
+std::vector<prompts::Prompt>
+ProxyProvider::list_prompts_for_pin(const util::versions::Pin& pin) const
+{
     std::vector<prompts::Prompt> out;
     try
     {
         auto client = connect();
         for (const auto& info : client.list_prompts())
-            out.push_back(make_prompt(info));
+        {
+            auto component = make_prompt(util::versions::resolve_advertised(info, pin));
+            component.available_versions = util::versions::advertised_versions(info._meta);
+            out.push_back(std::move(component));
+        }
     }
     catch (const std::exception& e)
     {
@@ -466,6 +563,8 @@ std::vector<prompts::Prompt> ProxyProvider::list_prompts() const
             return {};
         }
     }
+    if (pin)
+        return out;
     std::lock_guard<std::mutex> lock(mutex_);
     prompts_ = {out, std::chrono::steady_clock::now(), true};
     return out;
@@ -496,6 +595,8 @@ std::optional<prompts::Prompt> ProxyProvider::get_prompt(const std::string& name
 std::vector<skills::MCPSkill> ProxyProvider::backend_skills() const
 {
     auto client = connect();
+    if (!client.is_modern())
+        return {};
     std::vector<skills::MCPSkill> entries;
     std::optional<std::string> cursor;
     std::set<std::string> seen;
@@ -515,8 +616,22 @@ std::vector<skills::MCPSkill> ProxyProvider::backend_skills() const
                 return {};
             throw;
         }
-        for (const auto& entry : body.value("skills", Json::array()))
-            entries.push_back(skills::MCPSkill::from_json(entry));
+        if (!body.contains("skills") || !body["skills"].is_array() ||
+            (body.contains("nextCursor") && !body["nextCursor"].is_null() &&
+             !body["nextCursor"].is_string()))
+            throw RpcError("Backend returned an invalid skills/list result", -32603);
+        for (const auto& entry : body["skills"])
+        {
+            try
+            {
+                entries.push_back(skills::MCPSkill::from_json(entry));
+            }
+            catch (const std::exception&)
+            {
+                std::cerr
+                    << "[fastmcpp] Omitting an invalid Skills entry from backend skills/list\n";
+            }
+        }
         if (!body.contains("nextCursor") || body["nextCursor"].is_null())
             return entries;
         const std::string next = body["nextCursor"].get<std::string>();
@@ -531,10 +646,20 @@ std::vector<skills::MCPSkill> ProxyProvider::backend_skills() const
 std::optional<skills::MCPSkill> ProxyProvider::backend_skill(const std::string& uri) const
 {
     auto client = connect();
+    if (!client.is_modern())
+        return std::nullopt;
     try
     {
         Json body = send(client, "skills/get", Json{{"uri", uri}});
-        return skills::MCPSkill::from_json(body.at("skill"));
+        try
+        {
+            return skills::MCPSkill::from_json(body.at("skill"));
+        }
+        catch (const std::exception&)
+        {
+            std::cerr << "[fastmcpp] Omitting an invalid Skills entry from backend skills/get\n";
+            return std::nullopt;
+        }
     }
     catch (const std::exception& e)
     {
@@ -555,7 +680,8 @@ bool ProxyProvider::serves_resource(const FastMCP& server, const std::string& ur
     {
         if (auto res = provider->get_resource_transformed(uri))
         {
-            if (provider.get() != this)
+            if (provider.get() != this ||
+                !server.component_enabled(transforms::ComponentRef::of(*res)))
                 return false;
             return res->auth.empty() ||
                    server::component_auth_allows(
@@ -568,7 +694,13 @@ bool ProxyProvider::serves_resource(const FastMCP& server, const std::string& ur
     }
     for (const auto& provider : server.providers())
         if (auto templ = provider->get_resource_template_transformed(uri))
-            return provider.get() == this;
+            return provider.get() == this &&
+                   server.component_enabled(transforms::ComponentRef::of(*templ)) &&
+                   server::component_auth_allows(
+                       templ->auth,
+                       server::AuthComponent{
+                           "resource_template", templ->uri_template,
+                           std::set<std::string>(templ->tags.begin(), templ->tags.end())});
     return false;
 }
 

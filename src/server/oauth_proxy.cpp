@@ -46,6 +46,7 @@ constexpr double kRefreshReuseGraceSeconds = 60.0;
 constexpr double kStateCullIntervalSeconds = 3600.0;
 constexpr long long kTransactionTtl = 15 * 60;
 constexpr const char* kIdJagGrantMarker = "id_jag";
+constexpr const char* kWorkloadGrantMarker = "workload";
 constexpr std::size_t kMaxRememberedClients = 25;
 constexpr std::size_t kMaxCsrfTokens = 10;
 constexpr long long kRememberMaxAge = 365LL * 24 * 3600;
@@ -447,7 +448,25 @@ class ProxyRevocationAdapter : public OAuthProvider
     std::optional<RefreshToken> load_refresh_token(const OAuthClientInformation& client,
                                                    const std::string& refresh_token) override
     {
-        return proxy_.load_refresh_token(client, refresh_token);
+        // Rotation may already have removed the record. The signed grant
+        // still identifies its owner and can be revoked until it expires.
+        try
+        {
+            const Json payload = proxy_.jwt_issuer().verify_token(refresh_token, "refresh");
+            if (opt_str(payload, "client_id") != client.client_id)
+                return std::nullopt;
+            RefreshToken out;
+            out.token = refresh_token;
+            out.client_id = client.client_id;
+            out.scopes = detail::split_whitespace(opt_str(payload, "scope").value_or(""));
+            if (const auto exp = opt_num(payload, "exp"))
+                out.expires_at = static_cast<std::int64_t>(*exp);
+            return out;
+        }
+        catch (const std::exception&)
+        {
+            return std::nullopt;
+        }
     }
     OAuthToken exchange_refresh_token(const OAuthClientInformation& client,
                                       const RefreshToken& refresh_token,
@@ -900,8 +919,17 @@ OAuthProxy::OAuthProxy(OAuthProxyOptions options)
             client_registration_options_->valid_scopes);
 
     if (options_.identity_assertion)
+    {
         identity_assertion_validator_ =
             std::make_unique<IdentityAssertionValidator>(*options_.identity_assertion, issuer_url_);
+        identity_assertion_validator_->set_http(options_.http);
+    }
+    if (options_.workload_grant)
+    {
+        workload_validator_ =
+            std::make_unique<WorkloadGrantValidator>(*options_.workload_grant, issuer_url_);
+        workload_validator_->set_http(options_.http);
+    }
 }
 
 OAuthProxy::~OAuthProxy()
@@ -1368,8 +1396,9 @@ OAuthToken OAuthProxy::exchange_authorization_code(const OAuthClientInformation&
 
     std::optional<std::string> refresh_token;
     if (refresh_jti && refresh_expires_in && *refresh_expires_in)
-        refresh_token = jwt_issuer().issue_refresh_token(
-            client.client_id, granted_scopes, *refresh_jti, *refresh_expires_in, upstream_claims);
+        refresh_token = jwt_issuer().issue_refresh_token(client.client_id, granted_scopes,
+                                                         *refresh_jti, *refresh_expires_in,
+                                                         upstream_claims, upstream_token_id);
 
     client_storage_->put(kJtiMappings, access_jti,
                          jti_mapping_json(access_jti, upstream_token_id, now()),
@@ -1396,6 +1425,74 @@ OAuthToken OAuthProxy::exchange_authorization_code(const OAuthClientInformation&
     out.expires_in = fastmcp_access_expires_in;
     out.refresh_token = refresh_token;
     out.scope = join(granted_scopes, " ");
+    return out;
+}
+
+OAuthToken OAuthProxy::exchange_workload_grant(const IdentityAssertionParams& params)
+{
+    if (!options_.workload_grant || !workload_validator_)
+        throw TokenError("unsupported_grant_type",
+                         "The JWT bearer grant is not supported by this authorization server");
+    if (truthy(params.resource) && resource_url_ && !resource_matches(*params.resource))
+        throw TokenError("invalid_target", "Resource does not match this server");
+
+    Json claims;
+    try
+    {
+        claims = workload_validator_->validate(params.assertion);
+    }
+    catch (const IdentityAssertionError&)
+    {
+        throw TokenError("invalid_grant", "Invalid workload authorization grant; the issuing "
+                                          "platform must send a valid grant");
+    }
+    const auto& config = *options_.workload_grant;
+    if (config.policy && !config.policy(claims))
+        throw TokenError("invalid_grant", "This workload is not permitted; an administrator of "
+                                          "this server must allow it");
+
+    auto cap = config.scopes;
+    if (!cap && !default_scope_str_.empty())
+        cap = detail::split_whitespace(default_scope_str_);
+    auto allowed = assertion_granted_scopes(claims);
+    if (cap)
+    {
+        if (allowed.empty())
+            allowed = *cap;
+        else
+            allowed.erase(std::remove_if(allowed.begin(), allowed.end(),
+                                         [&](const auto& scope) { return !contains(*cap, scope); }),
+                          allowed.end());
+    }
+    if (params.scopes && !params.scopes->empty())
+    {
+        std::set<std::string> refused;
+        for (const auto& scope : *params.scopes)
+            if (!contains(allowed, scope))
+                refused.insert(scope);
+        if (!refused.empty())
+            throw TokenError(
+                "invalid_scope",
+                "Scopes not allowed for this workload: " +
+                    join(std::vector<std::string>(refused.begin(), refused.end()), " "));
+        allowed.erase(std::remove_if(allowed.begin(), allowed.end(), [&](const auto& scope)
+                                     { return !contains(*params.scopes, scope); }),
+                      allowed.end());
+    }
+
+    for (const auto* key : {"aud", "exp", "iat", "nbf", "jti"})
+        claims.erase(key);
+    const auto subject = detail::py_str(claims.at("sub"));
+    const Json extra = {{"fastmcp_grant", kWorkloadGrantMarker},
+                        {"assertion_iss", claims.at("iss")},
+                        {"workload", claims}};
+    OAuthToken out;
+    out.access_token = jwt_issuer().issue_access_token(subject, allowed, token_urlsafe(32),
+                                                       config.access_token_expiry_seconds,
+                                                       std::nullopt, subject, extra);
+    out.token_type = "Bearer";
+    out.expires_in = config.access_token_expiry_seconds;
+    out.scope = join(allowed, " ");
     return out;
 }
 
@@ -1656,8 +1753,9 @@ OAuthToken OAuthProxy::exchange_refresh_token(const OAuthClientInformation& clie
                          secs(fastmcp_access_expires_in));
 
     const std::string new_refresh_jti = token_urlsafe(32);
-    const std::string new_refresh = jwt_issuer().issue_refresh_token(
-        client.client_id, refreshed_scopes, new_refresh_jti, refresh_ttl, upstream_claims);
+    const std::string new_refresh =
+        jwt_issuer().issue_refresh_token(client.client_id, refreshed_scopes, new_refresh_jti,
+                                         refresh_ttl, upstream_claims, set.upstream_token_id);
     client_storage_->put(kJtiMappings, new_refresh_jti,
                          jti_mapping_json(new_refresh_jti, set.upstream_token_id, now()),
                          secs(refresh_ttl));
@@ -1776,13 +1874,15 @@ std::optional<AccessToken> OAuthProxy::load_access_token(const std::string& toke
         Json upstream_claims =
             payload.contains("upstream_claims") ? payload["upstream_claims"] : Json(nullptr);
 
-        if (payload.contains("fastmcp_grant") && payload["fastmcp_grant"] == kIdJagGrantMarker)
+        const auto marker = opt_str(payload, "fastmcp_grant");
+        if (marker == kIdJagGrantMarker || marker == kWorkloadGrantMarker)
         {
-            if (!options_.identity_assertion)
+            if (marker == kIdJagGrantMarker ? !options_.identity_assertion
+                                            : !options_.workload_grant)
                 return std::nullopt;
             {
                 std::lock_guard<std::mutex> lock(mu_);
-                if (revoked_id_jag_jtis_.count(jti))
+                if (revoked_self_contained_jtis_.count(jti))
                     return std::nullopt;
             }
             AccessToken at;
@@ -1796,6 +1896,8 @@ std::optional<AccessToken> OAuthProxy::load_access_token(const std::string& toke
             if (payload.contains("sub") && detail::truthy(payload["sub"]))
                 at.subject = detail::py_str(payload["sub"]);
             at.claims = payload;
+            if (auto issuer = opt_str(payload, "assertion_iss"); truthy(issuer))
+                at.claims["iss"] = *issuer;
             return at;
         }
 
@@ -1804,7 +1906,8 @@ std::optional<AccessToken> OAuthProxy::load_access_token(const std::string& toke
             return std::nullopt;
         const auto upstream_json = client_storage_->get(
             kUpstreamTokens, mapping->at("upstream_token_id").get<std::string>());
-        if (!upstream_json)
+        if (!upstream_json ||
+            client_storage_->get(kEndedGrants, mapping->at("upstream_token_id").get<std::string>()))
             return std::nullopt;
         UpstreamTokenSet set = UpstreamTokenSet::from_json(*upstream_json);
 
@@ -1919,8 +2022,8 @@ void OAuthProxy::revoke_token_impl(const std::variant<AccessToken, RefreshToken>
 {
     if (const auto* rt = std::get_if<RefreshToken>(&token))
     {
-        client_storage_->remove(kRefreshTokens, hash_token(rt->token));
         revoke_refresh_grant(*rt);
+        client_storage_->remove(kRefreshTokens, hash_token(rt->token));
         return;
     }
     const auto& at = std::get<AccessToken>(token);
@@ -1936,17 +2039,20 @@ void OAuthProxy::revoke_token_impl(const std::variant<AccessToken, RefreshToken>
         payload.reset();
     }
     if (payload && payload->contains("fastmcp_grant") &&
-        (*payload)["fastmcp_grant"] == kIdJagGrantMarker)
+        ((*payload)["fastmcp_grant"] == kIdJagGrantMarker ||
+         (*payload)["fastmcp_grant"] == kWorkloadGrantMarker))
     {
         const double t = now();
         std::lock_guard<std::mutex> lock(mu_);
-        for (auto it = revoked_id_jag_jtis_.begin(); it != revoked_id_jag_jtis_.end();)
-            it = it->second > t ? std::next(it) : revoked_id_jag_jtis_.erase(it);
+        for (auto it = revoked_self_contained_jtis_.begin();
+             it != revoked_self_contained_jtis_.end();)
+            it = it->second > t ? std::next(it) : revoked_self_contained_jtis_.erase(it);
         const auto jti = opt_str(*payload, "jti");
         if (truthy(jti))
         {
             const bool numeric_exp = payload->contains("exp") && (*payload)["exp"].is_number();
-            revoked_id_jag_jtis_[*jti] = numeric_exp ? (*payload)["exp"].get<double>() : t + 3600;
+            revoked_self_contained_jtis_[*jti] =
+                numeric_exp ? (*payload)["exp"].get<double>() : t + 3600;
         }
         return;
     }
@@ -1962,29 +2068,33 @@ void OAuthProxy::revoke_token_impl(const std::variant<AccessToken, RefreshToken>
 
 void OAuthProxy::revoke_refresh_grant(const RefreshToken& token)
 {
-    std::string refresh_jti;
+    std::string refresh_jti, upstream_token_id;
     try
     {
         const Json payload = jwt_issuer().verify_token(token.token, "refresh");
         refresh_jti = payload.at("jti").get<std::string>();
+        upstream_token_id = opt_str(payload, "grant").value_or("");
     }
     catch (const std::exception& e)
     {
         std::cerr << "[fastmcpp] Failed to revoke token with upstream server: " << e.what() << "\n";
         return;
     }
-    const auto mapping = client_storage_->get(kJtiMappings, refresh_jti);
-    if (!mapping)
-        return;
-    const std::string upstream_token_id = mapping->at("upstream_token_id").get<std::string>();
+    if (upstream_token_id.empty())
+    {
+        const auto mapping = client_storage_->get(kJtiMappings, refresh_jti);
+        if (!mapping)
+            return;
+        upstream_token_id = mapping->at("upstream_token_id").get<std::string>();
+    }
     if (const auto j = client_storage_->get(kUpstreamTokens, upstream_token_id))
     {
         const auto set = UpstreamTokenSet::from_json(*j);
         if (truthy(set.refresh_token))
             revoke_upstream(*set.refresh_token);
     }
-    client_storage_->remove(kJtiMappings, refresh_jti);
     end_grant(upstream_token_id);
+    client_storage_->remove(kJtiMappings, refresh_jti);
 }
 
 void OAuthProxy::revoke_upstream(const std::string& upstream_token)
@@ -2027,7 +2137,7 @@ std::vector<CustomRoute> OAuthProxy::get_routes(const std::optional<std::string>
         std::make_shared<EnhancedAuthorizationHandler>(*this, base_url, issuer_url_);
 
     std::function<CustomRouteResponse(const CustomRouteRequest&)> token_route;
-    if (cimd_manager_ || options_.identity_assertion)
+    if (cimd_manager_ || options_.identity_assertion || options_.workload_grant)
     {
         std::shared_ptr<ClientAuthenticator> authenticator;
         if (cimd_manager_)
@@ -2035,8 +2145,9 @@ std::vector<CustomRoute> OAuthProxy::get_routes(const std::optional<std::string>
                 *this, cimd_manager_, token_endpoint_url());
         else
             authenticator = std::make_shared<ClientAuthenticator>(*this);
-        auto token_handler = std::make_shared<TokenHandler>(
-            *this, authenticator, options_.identity_assertion.has_value());
+        auto token_handler = std::make_shared<TokenHandler>(*this, authenticator,
+                                                            options_.identity_assertion.has_value(),
+                                                            options_.workload_grant.has_value());
         token_route = cors_handler([token_handler](const CustomRouteRequest& req)
                                    { return token_handler->handle(req); }, {"POST", "OPTIONS"});
     }
@@ -2101,6 +2212,12 @@ std::vector<CustomRoute> OAuthProxy::get_routes(const std::optional<std::string>
             if (cimd_manager_)
                 m["client_id_metadata_document_supported"] = true;
             m["authorization_response_iss_parameter_supported"] = true;
+        }
+        if (options_.workload_grant)
+        {
+            if (!options_.identity_assertion)
+                m["grant_types_supported"].push_back(JWT_BEARER_GRANT_TYPE);
+            m["authorization_grant_profiles_supported"].push_back(WAG_GRANT_PROFILE);
         }
         metadata_body = m.dump();
     }
@@ -3135,6 +3252,7 @@ OAuthProxyOptions OIDCProxy::proxy_options(OIDCProxyOptions& options,
     o.client_registration_ttl_seconds = options.client_registration_ttl_seconds;
     o.enable_cimd = options.enable_cimd;
     o.identity_assertion = options.identity_assertion;
+    o.workload_grant = options.workload_grant;
     o.http = options.http;
     if (truthy(options.redirect_path))
         o.redirect_path = options.redirect_path;

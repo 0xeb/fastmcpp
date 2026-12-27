@@ -154,7 +154,7 @@ class CIMDAssertionValidator
     /// Seen-jti cache bound (default 10000); for tests.
     void set_jti_cache_max_size(std::size_t n);
     /// Record @p jti as used until @p exp; for tests.
-    void remember_jti(const std::string& jti, double exp);
+    void remember_jti(const std::string& jti, double exp, const std::string& client_id = {});
     std::size_t jti_cache_size();
     /// Clock in seconds since the epoch; for tests.
     void set_clock(std::function<double()> clock);
@@ -166,7 +166,10 @@ class CIMDAssertionValidator
 
     std::function<double()> clock_;
     std::mutex mutex_;
-    std::unordered_map<std::string, double> jti_cache_;
+    using ReplayCache = std::unordered_map<std::string, double>;
+    std::unordered_map<std::string, ReplayCache> jti_cache_;
+    std::size_t jti_total_ = 0;
+    static constexpr std::size_t kMaxTotal = 100000;
     std::size_t jti_cache_max_size_ = 10000;
     std::chrono::steady_clock::time_point last_cleanup_;
     std::map<std::string, std::shared_ptr<JWTVerifier>> verifiers_;

@@ -37,7 +37,10 @@
 // clang-format off
 #include <windows.h>
 #include <shellapi.h>
+#include "../internal/process.hpp"
 // clang-format on
+#else
+#include <unistd.h>
 #endif
 
 namespace
@@ -80,17 +83,19 @@ static int usage(int exit_code = 1)
     std::cout << "fastmcpp " << fastmcpp::VERSION_MAJOR << "." << fastmcpp::VERSION_MINOR << "."
               << fastmcpp::VERSION_PATCH << "\n";
     std::cout << "Usage:\n";
-    std::cout << "  fastmcpp --help\n";
+    std::cout << "  fastmcpp --help | --version | version\n";
+    std::cout << "  fastmcpp python <FastMCP CLI arguments>  (uses FASTMCPP_PYTHON or python)\n";
     std::cout << "  fastmcpp client sum <a> <b>\n";
     std::cout << "  fastmcpp discover [connection options] [--pretty]\n";
     std::cout << "  fastmcpp list <tools|resources|resource-templates|prompts> [connection "
                  "options] [--pretty]\n";
-    std::cout << "  fastmcpp call <tool> [--args <json>] [connection options] [--pretty]\n";
+    std::cout << "  fastmcpp call <tool> [--version <pin>] [--args <json>] [connection options] "
+                 "[--pretty]\n";
     std::cout << "  fastmcpp generate-cli <server_spec> [output] [--force] [--timeout <seconds>] "
                  "[--auth <mode>] [--header <KEY=VALUE>] [--no-skill]\n";
-    std::cout
-        << "  fastmcpp install <stdio|mcp-json|goose|cursor|claude-desktop|claude-code|gemini-cli> "
-           "[server_spec]\n";
+    std::cout << "  fastmcpp install "
+                 "<stdio|mcp-json|goose|cursor|claude-desktop|claude-code|gemini-cli|codex-cli> "
+                 "[server_spec]\n";
     std::cout << "  fastmcpp tasks --help\n";
     std::cout << "  fastmcpp events <list|watch> --help\n";
     std::cout << "  fastmcpp auth cimd <create|validate> --help\n";
@@ -137,6 +142,7 @@ static int install_usage(int exit_code = 1)
     std::cout << "  cursor           Print Cursor deeplink URL\n";
     std::cout << "  claude-desktop   Print config snippet for Claude Desktop\n";
     std::cout << "  claude-code      Print claude-code install command\n";
+    std::cout << "  codex-cli        Print Codex CLI install command\n";
     std::cout << "  gemini-cli       Print gemini-cli install command\n";
     return exit_code;
 }
@@ -1036,8 +1042,8 @@ static int run_call_command(int argc, char** argv)
     std::vector<std::string> args = collect_args(argc, argv, 2);
     if (consume_flag(args, "--help") || consume_flag(args, "-h"))
     {
-        std::cout
-            << "Usage: fastmcpp call <tool> [--args <json>] [connection options] [--pretty]\n";
+        std::cout << "Usage: fastmcpp call <tool> [--version <pin>] [--args <json>] [connection "
+                     "options] [--pretty]\n";
         return 0;
     }
     if (args.empty())
@@ -1050,6 +1056,7 @@ static int run_call_command(int argc, char** argv)
     args.erase(args.begin());
 
     bool pretty = consume_flag(args, "--pretty");
+    auto version = consume_flag_value(args, "--version");
     std::string args_json = "{}";
     if (auto raw = consume_flag_value(args, "--args"))
         args_json = *raw;
@@ -1085,8 +1092,10 @@ static int run_call_command(int argc, char** argv)
     {
         auto client = make_client_from_connection(*conn);
         initialize_client(client);
-        fastmcpp::Json result = client.call(
-            "tools/call", fastmcpp::Json{{"name", tool_name}, {"arguments", parsed_args}});
+        fastmcpp::Json payload = {{"name", tool_name}, {"arguments", parsed_args}};
+        if (version)
+            payload["_meta"]["fastmcp"]["version"] = *version;
+        fastmcpp::Json result = client.call("tools/call", payload);
         dump_json(result, pretty);
         return 0;
     }
@@ -2250,6 +2259,17 @@ static int run_install_command(int argc, char** argv)
                                    copy_mode);
     }
 
+    if (target == "codex-cli" || target == "codex")
+    {
+        std::replace(server_name.begin(), server_name.end(), ' ', '-');
+        std::ostringstream cmd;
+        cmd << "codex mcp add " << shell_quote(server_name);
+        for (const auto& [key, value] : env->items())
+            cmd << " --env " << shell_quote(key + "=" + value.get<std::string>());
+        cmd << " -- " << build_stdio_command_line(command, command_args);
+        return emit_install_output(cmd.str(), copy_mode);
+    }
+
     if (target == "gemini-cli")
     {
         return emit_install_output(build_add_command("gemini", server_name, command, command_args),
@@ -2299,7 +2319,15 @@ static int run_install_command(int argc, char** argv)
             if (!workspace_config.contains("mcpServers") ||
                 !workspace_config["mcpServers"].is_object())
                 workspace_config["mcpServers"] = fastmcpp::Json::object();
-            workspace_config["mcpServers"][server_name] = server_config;
+            auto& existing = workspace_config["mcpServers"][server_name];
+            if (existing.is_object() && existing.contains("env") && existing["env"].is_object())
+            {
+                auto merged = existing["env"];
+                if (server_config.contains("env"))
+                    merged.update(server_config["env"]);
+                server_config["env"] = std::move(merged);
+            }
+            existing = server_config;
 
             std::ofstream out(cursor_file, std::ios::binary | std::ios::trunc);
             if (!out)
@@ -2327,6 +2355,30 @@ static int run_install_command(int argc, char** argv)
 }
 
 } // namespace
+
+// Explicitly opt in to Python-only functionality. Keep stdio available to MCP
+// servers and pass the original arguments directly, without a shell.
+static int run_python_cli(int argc, char** argv)
+{
+    const auto* configured = std::getenv("FASTMCPP_PYTHON");
+    std::string python = configured && *configured ? configured : "python";
+    std::vector<std::string> arguments{"-I", "-m", "fastmcp.cli"};
+    arguments.insert(arguments.end(), argv + 2, argv + argc);
+#ifdef _WIN32
+    const auto status = fastmcpp::process::run_attached(python, arguments);
+    if (status != -1)
+        return status;
+#else
+    std::vector<char*> command{python.data()};
+    for (auto& arg : arguments)
+        command.push_back(arg.data());
+    command.push_back(nullptr);
+    execvp(python.c_str(), command.data());
+#endif
+    std::cerr
+        << "Cannot start Python. Set FASTMCPP_PYTHON to an interpreter with FastMCP installed.\n";
+    return 127;
+}
 
 int main(int argc, char** argv)
 {
@@ -2364,6 +2416,13 @@ int main(int argc, char** argv)
     if (cmd == "--help" || cmd == "-h")
         return usage(0);
 
+    if (cmd == "--version" || cmd == "version")
+    {
+        std::cout << "fastmcpp " << fastmcpp::VERSION_STRING << "\n";
+        return 0;
+    }
+    if (cmd == "python")
+        return run_python_cli(argc, argv);
     if (cmd == "client")
     {
         if (argc >= 5 && std::string(argv[2]) == "sum")

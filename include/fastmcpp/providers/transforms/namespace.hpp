@@ -35,6 +35,8 @@ class Namespace : public Transform
     std::string transform_uri(const std::string& uri) const;
     std::optional<std::string> reverse_uri(const std::string& uri) const;
 
+    void project_prompt(prompts::Prompt& prompt) const;
+
     static tools::Tool clone_tool_with_name(const tools::Tool& tool, const std::string& name);
 
     std::string prefix_;

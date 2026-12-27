@@ -328,6 +328,12 @@ class Context
     /// True while a background task (SEP-1686 or the tasks extension) runs
     /// this code.
     bool is_background_task() const;
+    /// Poll at safe points in a long-running tool to stop cooperatively.
+    /// The transport discards the result of an abandoned call.
+    bool cancel_requested() const noexcept
+    {
+        return fastmcpp::server::cancel_requested();
+    }
     /// The background task's id, when running in one.
     std::optional<std::string> task_id() const;
     /// The id of the request that started this execution: the current request,

@@ -3,22 +3,30 @@
 #include "../internal/pyjson.hpp"
 #include "../internal/pylax.hpp"
 #include "../internal/pyurl.hpp"
+#include "event_time.hpp"
 #include "fastmcpp/app.hpp"
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/mcp/envelope.hpp"
 #include "fastmcpp/mcp/subscriptions.hpp"
 #include "fastmcpp/protocol.hpp"
+#include "fastmcpp/server/auth_context.hpp"
+#include "fastmcpp/server/request_scope.hpp"
 #include "fastmcpp/server/subscriptions.hpp"
+#ifdef FASTMCPP_HAS_SERVER_AUTH
+#include "ssrf_detail.hpp"
+#endif
 #include "fastmcpp/util/crypto.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <deque>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <variant>
@@ -88,35 +96,7 @@ double now_seconds()
     return static_cast<double>(us) / 1e6;
 }
 
-// datetime.isoformat() of a UTC time: microseconds only when non-zero.
-std::string isoformat_utc(double epoch)
-{
-    auto secs = static_cast<std::int64_t>(std::floor(epoch));
-    auto micros =
-        static_cast<std::int64_t>(std::llround((epoch - static_cast<double>(secs)) * 1e6));
-    if (micros >= 1000000)
-    {
-        secs += 1;
-        micros -= 1000000;
-    }
-    const std::time_t t = static_cast<std::time_t>(secs);
-    std::tm tm{};
-#ifdef _WIN32
-    gmtime_s(&tm, &t);
-#else
-    gmtime_r(&t, &tm);
-#endif
-    char buf[64];
-    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d", tm.tm_year + 1900,
-                  tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    std::string out = buf;
-    if (micros)
-    {
-        std::snprintf(buf, sizeof buf, ".%06lld", static_cast<long long>(micros));
-        out += buf;
-    }
-    return out + "+00:00";
-}
+using event_detail::isoformat_utc;
 
 Json plain(const OrderedJson& value)
 {
@@ -463,8 +443,15 @@ struct EventsExtension::Registration
     /// A subscription's arguments, validated and coerced for the hook.
     Json arguments(const Json& given) const
     {
-        if (!type.input_schema)
-            return given;
+        if (!type.for_subscription && type.input_schema &&
+            type.input_schema->contains("properties") &&
+            (*type.input_schema)["properties"].empty() && !given.empty())
+        {
+            std::string keys;
+            for (const auto& [key, value] : given.items())
+                keys += (keys.empty() ? "" : ", ") + key;
+            throw McpError(mcp::kInvalidParams, type.name + " takes no arguments, got " + keys);
+        }
         auto result = pylax::validate_object(*type.input_schema, given, pylax::SchemaMode::Call);
         if (auto* errors = std::get_if<std::vector<pyjson::LineError>>(&result))
             throw McpError(mcp::kInvalidParams,
@@ -549,6 +536,9 @@ struct EventsExtension::Registration
                 if (auto delivered = deliver(event, args, false))
                     out.events.push_back(std::move(*delivered));
             }
+            if (read.more && read.cursor == cursor)
+                throw std::runtime_error(
+                    "Event log reported more events without advancing the cursor");
             cursor = read.cursor;
             if (!read.more)
             {
@@ -872,23 +862,794 @@ class EventsExtension::Stream final : public ServerStream
 // EventsExtension
 // ---------------------------------------------------------------------------
 
+namespace
+{
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using namespace util::crypto;
+
+Bytes webhook_key(const std::string& secret)
+{
+    if (secret.compare(0, 6, "whsec_") != 0)
+        throw std::invalid_argument("A webhook secret starts with whsec_");
+    auto encoded = secret.substr(6);
+    std::replace(encoded.begin(), encoded.end(), '+', '-');
+    std::replace(encoded.begin(), encoded.end(), '/', '_');
+    encoded.erase(encoded.find_last_not_of('=') + 1);
+    auto key = base64url_decode(encoded);
+    if (!key || base64_encode(key->data(), key->size()) != secret.substr(6))
+        throw std::invalid_argument("A webhook secret is whsec_ followed by base64");
+    if (key->size() < 24 || key->size() > 64)
+        throw std::invalid_argument("A webhook secret encodes 24 to 64 bytes");
+    return *key;
+}
+
+std::string sign_delivery(const std::string& secret, const std::string& id, long long timestamp,
+                          const std::string& body)
+{
+    auto raw = id + "." + std::to_string(timestamp) + "." + body;
+    auto signature = hmac_sha256(webhook_key(secret),
+                                 reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size());
+    return "v1," + base64_encode(signature.data(), signature.size());
+}
+
+bool equal_bytes(const std::string& a, const std::string& b)
+{
+    return a.size() == b.size() &&
+           constant_time_equal(reinterpret_cast<const std::uint8_t*>(a.data()),
+                               reinterpret_cast<const std::uint8_t*>(b.data()), a.size());
+}
+
+std::string digest(const Json& parts)
+{
+    auto result = sha256(parts.dump(-1, ' ', true));
+    return hex(Bytes(result.begin(), result.end()));
+}
+} // namespace
+
+std::string new_webhook_secret()
+{
+    auto bytes = random_bytes(32);
+    return "whsec_" + base64_encode(bytes.data(), bytes.size());
+}
+
+WebhookHeaders signed_headers(const std::string& secret, const std::string& message_id,
+                              const std::string& subscription_id, const std::string& body)
+{
+    auto timestamp = static_cast<long long>(now_seconds());
+    return {{"content-type", "application/json"},
+            {"webhook-id", message_id},
+            {"webhook-timestamp", std::to_string(timestamp)},
+            {"webhook-signature", sign_delivery(secret, message_id, timestamp, body)},
+            {"X-MCP-Subscription-Id", subscription_id}};
+}
+
+Json verify_webhook(const std::vector<std::string>& secrets, const WebhookHeaders& headers,
+                    const std::string& body, int tolerance)
+{
+    WebhookHeaders lower;
+    for (const auto& [name, value] : headers)
+    {
+        auto key = name;
+        for (auto& c : key)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        lower[key] = value;
+    }
+    const auto& id = lower["webhook-id"];
+    const auto& timestamp = lower["webhook-timestamp"];
+    const auto& signatures = lower["webhook-signature"];
+    if (id.empty() || timestamp.empty() || signatures.empty())
+        throw WebhookVerificationError("Missing Standard Webhooks headers");
+    long long sent;
+    auto parsed = std::from_chars(timestamp.data(), timestamp.data() + timestamp.size(), sent);
+    if (parsed.ec != std::errc{} || parsed.ptr != timestamp.data() + timestamp.size())
+        throw WebhookVerificationError("Invalid webhook-timestamp");
+    auto now = static_cast<long long>(now_seconds());
+    if (sent < now - tolerance || sent > now + tolerance)
+        throw WebhookVerificationError("Delivery timestamp is outside the tolerance");
+    for (auto& secret : secrets)
+    {
+        auto expected = sign_delivery(secret, id, sent, body);
+        std::istringstream values(signatures);
+        for (std::string offered; values >> offered;)
+            if (equal_bytes(expected, offered))
+                return Json::parse(body);
+    }
+    throw WebhookVerificationError("No signature matches");
+}
+
+Json verify_webhook(const std::string& secret, const WebhookHeaders& headers,
+                    const std::string& body, int tolerance)
+{
+    return verify_webhook(std::vector<std::string>{secret}, headers, body, tolerance);
+}
+
+std::optional<std::string> InMemoryEventLog::source_position(const std::string& name)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = positions_.find(name); it != positions_.end())
+        return it->second;
+    return std::nullopt;
+}
+
+void InMemoryEventLog::save_source_position(const std::string& name, const std::string& position)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    positions_[name] = position;
+}
+
+bool InMemoryEventLog::hold_source(const std::string& name, const std::string& holder,
+                                   std::chrono::milliseconds lease)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& current = leases_[name];
+    auto now = Clock::now();
+    if (current.first != holder && current.second > now)
+        return false;
+    current = {holder, now + lease};
+    return true;
+}
+
+void EventFeed::save_position(const std::string& value)
+{
+    if (!log_ || stop_requested())
+        throw std::logic_error("Source stopped");
+    log_->save_source_position(name, value);
+    position = value;
+}
+
+struct EventsExtension::Workers
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool stopping = false;
+    bool running = false;
+    bool pending = false;
+    std::map<std::string, EventSource> sources;
+    std::vector<std::thread> threads;
+    struct Subscription
+    {
+        std::string id, principal, name, url, secret, last_error, failing;
+        std::shared_ptr<const AccessToken> identity;
+        EventPoll poll;
+        double expires = 0, last_sent = 0, failed_since = 0, retry = 0;
+        unsigned attempts = 0;
+        bool truncated = false;
+    };
+    std::mutex subscriptions_mutex, delivery_mutex;
+    std::map<std::string, Subscription> subscriptions;
+    std::map<std::string, double> verified;
+    std::map<std::string, std::deque<double>> checks;
+};
+
+void EventsExtension::add_source(std::string name, EventSource source)
+{
+    if (name.empty() || !source)
+        throw std::invalid_argument("A source needs a name and a callable");
+    auto& w = *workers_;
+    std::lock_guard<std::mutex> lock(w.mutex);
+    if (w.running)
+        throw std::logic_error("Register sources before starting workers");
+    if (!w.sources.emplace(std::move(name), std::move(source)).second)
+        throw std::invalid_argument("An event source with this name is already registered");
+}
+
+void EventsExtension::start_workers()
+{
+    launch(false);
+}
+void EventsExtension::run_sources()
+{
+    launch(true);
+}
+
+void EventsExtension::launch(bool standalone)
+{
+    auto& w = *workers_;
+    std::unique_lock<std::mutex> lock(w.mutex);
+    if (w.running)
+        return;
+    auto* log = dynamic_cast<SourceLog*>(options_.log.get());
+    bool sources = (standalone || options_.sources) && !w.sources.empty();
+    if (sources && !log)
+        throw std::invalid_argument("An event source requires a log with positions and leases");
+    w.stopping = false;
+    w.running = true;
+    try
+    {
+        if (sources)
+            for (const auto& entry : w.sources)
+                w.threads.emplace_back(
+                    [&w, log, name = entry.first, source = entry.second]
+                    {
+                        auto holder = uuid4_hex();
+                        auto delay = 1s;
+                        auto wait = [&w](std::chrono::milliseconds duration)
+                        {
+                            std::unique_lock<std::mutex> lock(w.mutex);
+                            return w.changed.wait_for(lock, duration, [&] { return w.stopping; });
+                        };
+                        while (!wait(0ms))
+                        {
+                            auto started = Clock::now();
+                            try
+                            {
+                                if (!log->hold_source(name, holder, 30s))
+                                {
+                                    if (wait(10s))
+                                        break;
+                                    continue;
+                                }
+                                EventFeed feed;
+                                feed.log_ = log;
+                                feed.name = name;
+                                feed.position = log->source_position(name);
+                                bool done = false, lost = false;
+                                feed.stop_requested = [&]
+                                {
+                                    std::lock_guard<std::mutex> lock(w.mutex);
+                                    return lost || w.stopping;
+                                };
+                                feed.wait = [&](std::chrono::milliseconds duration)
+                                {
+                                    std::unique_lock<std::mutex> lock(w.mutex);
+                                    return w.changed.wait_for(lock, duration,
+                                                              [&] { return lost || w.stopping; });
+                                };
+                                std::thread renew(
+                                    [&]
+                                    {
+                                        std::unique_lock<std::mutex> lock(w.mutex);
+                                        while (!w.changed.wait_for(lock, 10s, [&]
+                                                                   { return done || w.stopping; }))
+                                        {
+                                            lock.unlock();
+                                            bool held = false;
+                                            try
+                                            {
+                                                held = log->hold_source(name, holder, 30s);
+                                            }
+                                            catch (...)
+                                            {
+                                            }
+                                            lock.lock();
+                                            if (!held)
+                                            {
+                                                lost = true;
+                                                w.changed.notify_all();
+                                                return;
+                                            }
+                                        }
+                                    });
+                                try
+                                {
+                                    source(feed);
+                                }
+                                catch (...)
+                                {
+                                }
+                                {
+                                    std::lock_guard<std::mutex> lock(w.mutex);
+                                    done = true;
+                                    w.changed.notify_all();
+                                }
+                                renew.join();
+                            }
+                            catch (...)
+                            {
+                            }
+                            if (Clock::now() - started >= 60s)
+                                delay = 1s;
+                            if (wait(delay))
+                                break;
+                            delay = std::min(60s, delay * 2);
+                        }
+                        try
+                        {
+                            log->hold_source(name, holder, 0ms);
+                        }
+                        catch (...)
+                        {
+                        }
+                    });
+        if (!standalone && options_.webhooks && options_.webhooks->sender)
+            w.threads.emplace_back(
+                [this, &w]
+                {
+                    std::unique_lock<std::mutex> lock(w.mutex);
+                    while (!w.stopping)
+                    {
+                        w.pending = false;
+                        lock.unlock();
+                        try
+                        {
+                            deliver_webhooks();
+                        }
+                        catch (...)
+                        {
+                        }
+                        lock.lock();
+                        w.changed.wait_for(lock, options_.webhooks->interval,
+                                           [&] { return w.pending || w.stopping; });
+                    }
+                });
+    }
+    catch (...)
+    {
+        lock.unlock();
+        stop_workers();
+        throw;
+    }
+}
+
+void EventsExtension::stop_workers()
+{
+    auto& w = *workers_;
+    std::unique_lock<std::mutex> lock(w.mutex);
+    if (!w.running || w.stopping)
+        return;
+    w.stopping = true;
+    w.changed.notify_all();
+    lock.unlock();
+    for (auto& thread : w.threads)
+        thread.join();
+    lock.lock();
+    w.threads.clear();
+    w.running = false;
+}
+
+namespace
+{
+std::string webhook_time(double epoch)
+{
+    auto timestamp = isoformat_utc(epoch);
+    timestamp.resize(timestamp.size() - 6);
+    return timestamp + "Z";
+}
+
+struct PostFailure
+{
+    std::string category;
+    bool retry = true;
+};
+
+std::string post_delivery(const WebhookDelivery& delivery, const std::string& url,
+                          const std::string& secret, const std::string& message_id,
+                          const std::string& subscription_id, const Json& payload)
+{
+    auto body = payload.dump(-1, ' ', true);
+    auto headers = signed_headers(secret, message_id, subscription_id, body);
+    std::pair<int, std::string> result;
+    try
+    {
+        if (delivery.post)
+            result = delivery.post(url, headers, body);
+        else
+        {
+#ifdef FASTMCPP_HAS_SERVER_AUTH
+            auth::ssrf::FetchOptions options;
+            options.timeout = options.overall_timeout = delivery.timeout;
+            options.max_size = 65536;
+            options.request_headers = std::move(headers);
+            for (int status = 200; status < 600; ++status)
+                options.allowed_status_codes.insert(status);
+            auto response =
+                auth::ssrf::detail::checked_request(url, std::move(options), std::move(body));
+            result = {response.status_code, std::move(response.content)};
+#else
+            throw PostFailure{"transport_unavailable", false};
+#endif
+        }
+    }
+#ifdef FASTMCPP_HAS_SERVER_AUTH
+    catch (const auth::ssrf::SSRFError&)
+    {
+        throw PostFailure{"connection_refused"};
+    }
+#endif
+    catch (const std::exception&)
+    {
+        throw PostFailure{"connection_refused"};
+    }
+    auto status = result.first;
+    if (status < 200 || status >= 300)
+        throw PostFailure{status >= 400 && status < 500 ? "http_4xx" : "http_5xx",
+                          status != 410 && status != 413};
+    return result.second.size() > 65536 ? std::string{} : result.second;
+}
+} // namespace
+
+Json EventsExtension::handle_webhook(const ExtensionRequest& request, bool remove)
+{
+    auto params = subscribe_params(request.params, false);
+    auto reg = subscription(request, params.name, params.arguments);
+    auto& delivery = *options_.webhooks;
+    const auto principal = current_principal();
+    if (!principal || !current_access_token())
+        throw McpError(kEventsForbidden, "Webhook delivery requires an authenticated client");
+    if (!request.params.contains("delivery") || !request.params["delivery"].is_object())
+        throw invalid_params();
+    const auto& target = request.params["delivery"];
+    if (!target.contains("url") || !target["url"].is_string())
+        throw invalid_params();
+    auto url = target["url"].get<std::string>();
+    auto id = "sub_" +
+              digest(Json::array({*principal, url, params.name, params.arguments})).substr(0, 24);
+    auto& w = *workers_;
+    std::unique_lock<std::mutex> lock(w.subscriptions_mutex);
+    auto now = now_seconds();
+    for (auto it = w.subscriptions.begin(); it != w.subscriptions.end();)
+        if (it->second.expires <= now)
+            it = w.subscriptions.erase(it);
+        else
+            ++it;
+    auto existing = w.subscriptions.find(id);
+    if (remove)
+    {
+        if (existing == w.subscriptions.end())
+            throw McpError(kEventsNotFound, "No such subscription", Json{{"kind", "subscription"}});
+        w.subscriptions.erase(existing);
+        return Json{{"resultType", "complete"}};
+    }
+    if ((target.contains("mode") && target["mode"] != "webhook") || !target.contains("secret") ||
+        !target["secret"].is_string())
+        throw invalid_params();
+    auto secret = target["secret"].get<std::string>();
+    std::string host;
+    try
+    {
+        auto parsed = internal::pyurl::urlsplit(url);
+        host = internal::pyurl::hostname(parsed).value_or("");
+        if (parsed.scheme != "https" || host.empty() || internal::pyurl::port(parsed) == 0 ||
+            parsed.netloc.find_first_of("@\\") != std::string::npos ||
+            url.find_first_of("\r\n") != std::string::npos || url.find('\0') != std::string::npos)
+            throw std::invalid_argument("url");
+    }
+    catch (const std::invalid_argument&)
+    {
+        throw McpError(mcp::kInvalidParams, "delivery.url must be an https URL");
+    }
+    try
+    {
+        webhook_key(secret);
+    }
+    catch (const std::invalid_argument& error)
+    {
+        throw McpError(mcp::kInvalidParams, std::string("delivery.secret: ") + error.what());
+    }
+    reg->arguments(params.arguments);
+    auto ttl = int_param(request.params, "ttlMs", "ttl_ms", 0);
+    auto grant =
+        ttl ? std::clamp(std::chrono::milliseconds(*ttl), delivery.min_ttl, delivery.max_ttl)
+            : delivery.max_ttl;
+    bool refresh = existing != w.subscriptions.end();
+    if (!refresh && delivery.max_subscriptions_per_client)
+    {
+        std::size_t count = 0;
+        for (auto& [key, value] : w.subscriptions)
+            if (value.principal == *principal)
+                ++count;
+        if (count >= *delivery.max_subscriptions_per_client)
+            throw McpError(kEventsResourceExhausted, "Too many webhook subscriptions");
+    }
+    Workers::Subscription sub;
+    if (refresh)
+        sub = existing->second;
+    else
+    {
+        sub.id = id;
+        sub.principal = *principal;
+        sub.name = params.name;
+        sub.url = url;
+        sub.poll.arguments = params.arguments;
+        sub.poll.cursor = params.cursor;
+        if (params.cursor)
+            sub.poll.max_age_ms = params.max_age_ms;
+        sub.poll.max_events = 1;
+    }
+    auto identity = std::make_shared<AccessToken>(*current_access_token());
+    identity->token.clear();
+    sub.identity = identity;
+    sub.secret = secret;
+    lock.unlock();
+    EventBatch batch;
+    try
+    {
+        batch = poll(sub.name, sub.poll);
+    }
+    catch (const McpError& error)
+    {
+        if (refresh && is_terminal(error.code()))
+        {
+            lock.lock();
+            w.subscriptions.erase(id);
+        }
+        throw;
+    }
+    if (!refresh)
+    {
+        if (!params.cursor || (batch.truncated && batch.events.empty()))
+        {
+            sub.poll.cursor = batch.cursor;
+            sub.poll.max_age_ms.reset();
+        }
+        if (!sub.poll.cursor)
+            throw McpError(kEventsUnsupported, "Event has no replay cursor");
+        sub.truncated = batch.truncated;
+    }
+
+    auto verification = digest(Json::array({*principal, url}));
+    lock.lock();
+    for (auto it = w.verified.begin(); it != w.verified.end();)
+        if (it->second <= now)
+            it = w.verified.erase(it);
+        else
+            ++it;
+    if (!w.verified.count(verification))
+    {
+        if (delivery.max_verifications_per_host)
+        {
+            for (auto it = w.checks.begin(); it != w.checks.end();)
+            {
+                auto& history = it->second;
+                while (!history.empty() && history.front() <= now - 60)
+                    history.pop_front();
+                if (history.empty())
+                    it = w.checks.erase(it);
+                else
+                    ++it;
+            }
+            auto& history = w.checks[host];
+            if (history.size() >= *delivery.max_verifications_per_host)
+                throw McpError(kEventsResourceExhausted, "Too many webhook verification requests");
+            history.push_back(now);
+        }
+        lock.unlock();
+        auto challenge = base64url_encode(random_bytes(24));
+        try
+        {
+            auto response =
+                post_delivery(delivery, url, secret, "msg_verification_" + hex(random_bytes(12)),
+                              id, Json{{"type", "verification"}, {"challenge", challenge}});
+            auto answer = Json::parse(response, nullptr, false);
+            if (!answer.contains("challenge") || !answer["challenge"].is_string() ||
+                !equal_bytes(answer["challenge"].get<std::string>(), challenge))
+                throw McpError(kCallbackEndpointError,
+                               "The callback endpoint did not echo the challenge",
+                               Json{{"reason", "challenge_failed"}});
+        }
+        catch (const PostFailure& failure)
+        {
+            throw McpError(kCallbackEndpointError, "The callback endpoint could not be verified",
+                           Json{{"reason", failure.category}});
+        }
+        lock.lock();
+    }
+    now = now_seconds();
+    w.verified[verification] = now + delivery.max_ttl.count() / 1000.0;
+    if (auto current = w.subscriptions.find(id); current != w.subscriptions.end())
+    {
+        auto latest = current->second;
+        latest.identity = sub.identity;
+        latest.secret = sub.secret;
+        sub = std::move(latest);
+        refresh = true;
+    }
+    else if (delivery.max_subscriptions_per_client)
+    {
+        std::size_t count = 0;
+        for (const auto& item : w.subscriptions)
+            if (item.second.principal == *principal)
+                ++count;
+        if (count >= *delivery.max_subscriptions_per_client)
+            throw McpError(kEventsResourceExhausted, "Too many webhook subscriptions");
+    }
+    sub.expires = now + grant.count() / 1000.0;
+    Json out = {{"id", id},
+                {"refreshBefore", webhook_time(sub.expires)},
+                {"truncated", sub.truncated},
+                {"resultType", "complete"}};
+    if (sub.poll.cursor)
+        out["cursor"] = *sub.poll.cursor;
+    if (refresh)
+    {
+        Json status = {{"active", true}};
+        if (sub.last_sent)
+            status["lastDeliveryAt"] = webhook_time(sub.last_sent);
+        if (sub.failed_since)
+            status["failedSince"] = webhook_time(sub.failed_since);
+        if (!sub.last_error.empty())
+            status["lastError"] = sub.last_error;
+        out["deliveryStatus"] = status;
+    }
+    sub.truncated = false;
+    w.subscriptions[id] = std::move(sub);
+    return out;
+}
+
+void EventsExtension::deliver_webhooks()
+{
+    if (!options_.webhooks)
+        throw std::logic_error("Webhook delivery is not configured");
+    auto& delivery = *options_.webhooks;
+    auto& w = *workers_;
+    std::unique_lock<std::mutex> sending(w.delivery_mutex, std::try_to_lock);
+    if (!sending)
+        return;
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lock(w.subscriptions_mutex);
+        for (auto& [id, sub] : w.subscriptions)
+            if (sub.retry <= now_seconds())
+                ids.push_back(id);
+    }
+    for (auto& id : ids)
+    {
+        for (int pass = 0; pass < 100; ++pass)
+        {
+            std::unique_lock<std::mutex> lock(w.subscriptions_mutex);
+            auto it = w.subscriptions.find(id);
+            if (it == w.subscriptions.end())
+                break;
+            if (it->second.expires <= now_seconds())
+            {
+                w.subscriptions.erase(it);
+                break;
+            }
+            auto sub = it->second;
+            lock.unlock();
+            EventBatch batch;
+            try
+            {
+                AccessTokenScope token(sub.identity);
+                RequestScopeGuard scope(nullptr);
+                batch = poll(sub.name, sub.poll);
+            }
+            catch (const McpError& error)
+            {
+                if (is_terminal(error.code()))
+                {
+                    lock.lock();
+                    if (w.subscriptions.erase(id))
+                    {
+                        lock.unlock();
+                        try
+                        {
+                            post_delivery(
+                                delivery, sub.url, sub.secret,
+                                "msg_terminated_" + digest(Json::array({id, ""})).substr(0, 24), id,
+                                Json{{"type", "terminated"}, {"error", error_payload(error)}});
+                        }
+                        catch (const PostFailure&)
+                        {
+                        }
+                    }
+                }
+                break;
+            }
+            auto start = sub.poll.cursor.value_or("");
+            auto send = [&](const std::string& message_id, const Json& data)
+            {
+                lock.lock();
+                auto current = w.subscriptions.find(id);
+                if (current == w.subscriptions.end() || current->second.expires <= now_seconds())
+                {
+                    lock.unlock();
+                    return false;
+                }
+                sub.secret = current->second.secret;
+                lock.unlock();
+                try
+                {
+                    post_delivery(delivery, sub.url, sub.secret, message_id, id, data);
+                    if (sub.failing.empty() || sub.failing == message_id)
+                    {
+                        sub.failing.clear();
+                        sub.last_error.clear();
+                        sub.failed_since = 0;
+                        sub.retry = 0;
+                        sub.attempts = 0;
+                    }
+                    if (!data.contains("type"))
+                        sub.last_sent = now_seconds();
+                    return true;
+                }
+                catch (const PostFailure& error)
+                {
+                    auto now = now_seconds();
+                    sub.last_error = error.category;
+                    if (sub.failing != message_id)
+                    {
+                        sub.failing = message_id;
+                        sub.failed_since = now;
+                        sub.attempts = 0;
+                    }
+                    if (error.retry &&
+                        (now - sub.failed_since) * 1000.0 <= delivery.retry_window.count())
+                    {
+                        sub.retry = now + std::min(120.0, delivery.interval.count() / 1000.0 *
+                                                              std::pow(2.0, sub.attempts++));
+                        return false;
+                    }
+                    sub.failed_since = 0;
+                    sub.retry = 0;
+                    sub.failing.clear();
+                    return true;
+                }
+            };
+            bool advance = true;
+            if (batch.truncated)
+            {
+                sub.truncated = true;
+                advance = send(
+                    "msg_gap_" + digest(Json::array({id, start})).substr(0, 24),
+                    Json{{"type", "gap"},
+                         {"cursor", batch.events.empty() ? batch.cursor.value_or("") : start}});
+            }
+            auto previous = start;
+            for (size_t i = 0; advance && i < batch.events.size(); ++i)
+            {
+                auto event = batch.events[i];
+                if (!event.event_id || event.event_id->empty())
+                    event.event_id = digest(Json::array(
+                        {previous,
+                         event.timestamp ? Json(webhook_time(*event.timestamp)) : Json(nullptr),
+                         event.data}));
+                previous = *event.event_id;
+                auto payload = occurrence(sub.name, event);
+                payload["timestamp"] = webhook_time(event.timestamp.value_or(now_seconds()));
+                payload["cursor"] =
+                    i + 1 == batch.events.size() ? batch.cursor.value_or("") : start;
+                advance = send("msg_" + digest(Json::array({id, previous})).substr(0, 32), payload);
+            }
+            if (advance)
+            {
+                sub.poll.cursor = batch.cursor;
+                if (!batch.has_more)
+                    sub.poll.max_age_ms.reset();
+            }
+            lock.lock();
+            auto current = w.subscriptions.find(id);
+            if (current == w.subscriptions.end())
+                break;
+            sub.secret = current->second.secret;
+            sub.expires = current->second.expires;
+            sub.identity = current->second.identity;
+            current->second = std::move(sub);
+            if (!advance || (!batch.has_more && batch.events.empty()) || !batch.cursor ||
+                *batch.cursor == start)
+                break;
+        }
+    }
+}
 EventsExtension::EventsExtension() : EventsExtension(Options{}) {}
 
-EventsExtension::EventsExtension(Options options) : options_(std::move(options))
+EventsExtension::EventsExtension(Options options)
+    : workers_(std::make_unique<Workers>()), options_(std::move(options))
 {
     if (options_.poll_interval_ms < 0)
         throw std::invalid_argument("poll_interval_ms must not be negative");
+    if (options_.webhooks)
+    {
+        const auto& delivery = *options_.webhooks;
+        if (delivery.min_ttl > delivery.max_ttl || delivery.min_ttl < 0ms ||
+            delivery.interval <= 0ms || !std::isfinite(delivery.timeout) || delivery.timeout <= 0)
+            throw std::invalid_argument("Invalid webhook delivery timing");
+    }
     if (!options_.log)
         options_.log = std::make_shared<InMemoryEventLog>(options_.emit_buffer);
 }
 
-EventsExtension::~EventsExtension() = default;
+EventsExtension::~EventsExtension()
+{
+    stop_workers();
+}
 
 void EventsExtension::add_event(EventType type)
 {
     if (type.name.empty())
         throw std::invalid_argument("An event type needs a name.");
-    if (type.for_subscription && !type.input_schema)
+    if (!type.input_schema)
         type.input_schema = OrderedJson{{"additionalProperties", false},
                                         {"properties", OrderedJson::object()},
                                         {"type", "object"}};
@@ -955,6 +1716,12 @@ void EventsExtension::emit(const std::string& name, const Json& data,
     if (meta && !meta->is_null())
         event.meta = std::move(meta);
     options_.log->append(name, event);
+    if (options_.webhooks)
+    {
+        std::lock_guard<std::mutex> lock(workers_->mutex);
+        workers_->pending = true;
+        workers_->changed.notify_all();
+    }
 }
 
 Json EventsExtension::descriptors() const
@@ -962,7 +1729,12 @@ Json EventsExtension::descriptors() const
     std::lock_guard<std::mutex> lock(mutex_);
     Json out = Json::array();
     for (const auto& [name, registration] : registrations_)
-        out.push_back(registration->descriptor(options_.push));
+    {
+        auto descriptor = registration->descriptor(options_.push);
+        if (options_.webhooks)
+            descriptor["delivery"].push_back("webhook");
+        out.push_back(std::move(descriptor));
+    }
     return out;
 }
 
@@ -994,7 +1766,7 @@ std::vector<MethodBinding> EventsExtension::methods()
     std::set<std::string> versions;
     for (const auto& v : protocol::kModernVersions)
         versions.insert(std::string(v));
-    return {
+    std::vector<MethodBinding> bindings = {
         MethodBinding(
             "events/list", [this](const ExtensionRequest& r) { return handle_list(r); }, versions),
         MethodBinding(
@@ -1003,6 +1775,16 @@ std::vector<MethodBinding> EventsExtension::methods()
             "events/stream", [this](const ExtensionRequest& r) { return handle_stream(r); },
             versions),
     };
+    if (options_.webhooks)
+    {
+        bindings.emplace_back(
+            "events/subscribe",
+            [this](const ExtensionRequest& r) { return handle_webhook(r, false); }, versions);
+        bindings.emplace_back(
+            "events/unsubscribe",
+            [this](const ExtensionRequest& r) { return handle_webhook(r, true); }, versions);
+    }
+    return bindings;
 }
 
 Json EventsExtension::handle_list(const ExtensionRequest& request)

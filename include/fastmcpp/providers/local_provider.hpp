@@ -38,19 +38,22 @@ class LocalProvider : public Provider
     const tools::Tool* add_tool(tools::Tool tool)
     {
         const auto& name = tool.name();
-        if (tools_.has(name))
-        {
-            if (!handle_duplicate("tool:" + name))
-                return &tools_.get(name);
-        }
+        if (tools_.has(name) && tools_.versions(name).count(tool.version()) &&
+            !handle_duplicate("tool:" + name))
+            return &tools_.versions(name).at(tool.version());
         tools_.register_tool(tool);
-        return &tools_.get(name);
+        return &tools_.versions(name).at(tool.version());
+    }
+
+    void remove_tool(const std::string& name, std::optional<std::string> version = std::nullopt)
+    {
+        tools_.remove_tool(name, version);
     }
 
     void add_resource(resources::Resource resource)
     {
         const auto& uri = resource.uri;
-        if (resources_.has(uri) && !handle_duplicate("resource:" + uri))
+        if (resources_.exact(uri, resource.version) && !handle_duplicate("resource:" + uri))
             return;
         resources_.register_resource(resource);
     }
@@ -58,31 +61,36 @@ class LocalProvider : public Provider
     void add_template(resources::ResourceTemplate resource_template)
     {
         const auto& uri_template = resource_template.uri_template;
-        auto it = template_index_.find(uri_template);
-        if (it != template_index_.end())
-        {
-            if (!handle_duplicate("resource_template:" + uri_template))
-                return;
-            resource_template.parse();
-            templates_[it->second] = std::move(resource_template);
-            return;
-        }
 
-        resource_template.parse();
-        template_index_[uri_template] = templates_.size();
-        templates_.push_back(std::move(resource_template));
+        if (resources_.exact_template(uri_template, resource_template.version) &&
+            !handle_duplicate("resource_template:" + uri_template))
+            return;
+        resources_.register_template(std::move(resource_template));
     }
 
     const prompts::Prompt* add_prompt(prompts::Prompt prompt)
     {
         const auto& name = prompt.name;
-        if (prompts_.has(name))
-        {
+        if (auto stored = prompts_.exact(name, prompt.version))
             if (!handle_duplicate("prompt:" + name))
-                return &prompts_.get(name);
-        }
+                return stored;
         prompts_.register_prompt(prompt);
-        return &prompts_.get(name);
+        return prompts_.exact(name, prompt.version);
+    }
+
+    void remove_resource(const std::string& uri, std::optional<std::string> version = std::nullopt)
+    {
+        resources_.remove_resource(uri, version);
+    }
+
+    void remove_template(const std::string& uri, std::optional<std::string> version = std::nullopt)
+    {
+        resources_.remove_template(uri, version);
+    }
+
+    void remove_prompt(const std::string& name, std::optional<std::string> version = std::nullopt)
+    {
+        prompts_.remove_prompt(name, version);
     }
 
     void clear()
@@ -90,15 +98,14 @@ class LocalProvider : public Provider
         tools_ = tools::ToolManager{};
         resources_ = resources::ResourceManager{};
         prompts_ = prompts::PromptManager{};
-        templates_.clear();
-        template_index_.clear();
     }
 
     std::vector<tools::Tool> list_tools() const override
     {
         std::vector<tools::Tool> result;
         for (const auto& name : tools_.list_names())
-            result.push_back(tools_.get(name));
+            for (const auto& entry : tools_.versions(name))
+                result.push_back(entry.second);
         return result;
     }
 
@@ -133,24 +140,20 @@ class LocalProvider : public Provider
 
     std::vector<resources::ResourceTemplate> list_resource_templates() const override
     {
-        return templates_;
+        return resources_.list_templates();
     }
 
     std::optional<resources::ResourceTemplate>
     get_resource_template(const std::string& uri) const override
     {
-        for (const auto& templ : templates_)
-            if (templ.match(uri))
-                return templ;
+        if (auto match = resources_.match_template(uri))
+            return *match->first;
         return std::nullopt;
     }
 
     std::vector<prompts::Prompt> list_prompts() const override
     {
-        std::vector<prompts::Prompt> result;
-        for (const auto& name : prompts_.list_names())
-            result.push_back(prompts_.get(name));
-        return result;
+        return prompts_.list();
     }
 
     std::optional<prompts::Prompt> get_prompt(const std::string& name) const override
@@ -188,9 +191,6 @@ class LocalProvider : public Provider
         }
         return false;
     }
-
-    std::vector<resources::ResourceTemplate> templates_;
-    std::unordered_map<std::string, size_t> template_index_;
 };
 
 } // namespace fastmcpp::providers

@@ -33,11 +33,13 @@
 namespace fastmcpp::server::auth
 {
 
+class JWTVerifier;
+
 /// The JOSE `typ` an ID-JAG must carry (SEP-990 §5.1).
 inline constexpr const char* ID_JAG_TYP = "oauth-id-jag+jwt";
 
-/// Configuration for accepting ID-JAGs at the token endpoint.
-struct IdentityAssertion
+/// Issuer trust shared by ID-JAG and workload authorization grants.
+struct TrustedIssuerConfig
 {
     /// Accepted `iss` values (exact match). Each issuer's JWKS is discovered
     /// via `{issuer}/.well-known/openid-configuration` unless listed in
@@ -65,7 +67,21 @@ struct IdentityAssertion
 
     /// Read a configuration object (the reference's field names).
     /// @throws std::invalid_argument as validate().
-    static IdentityAssertion from_json(const nlohmann::ordered_json& data);
+    static TrustedIssuerConfig from_json(const nlohmann::ordered_json& data);
+};
+
+using IdentityAssertion = TrustedIssuerConfig;
+
+inline constexpr const char* WAG_TYP = "oauth-wag+jwt";
+inline constexpr const char* WAG_GRANT_PROFILE = "urn:ietf:params:oauth:grant-profile:wag";
+
+/// Experimental workload authorization grants. An empty scope list forbids
+/// all scopes. An omitted list uses the server's advertised scopes.
+struct WorkloadGrant : TrustedIssuerConfig
+{
+    std::optional<std::vector<std::string>> scopes;
+    std::function<bool(const Json&)> policy;
+    static WorkloadGrant from_json(const nlohmann::ordered_json& data);
 };
 
 /// An assertion was rejected. The message is for server logs; the token
@@ -76,26 +92,14 @@ class IdentityAssertionError : public std::runtime_error
     using std::runtime_error::runtime_error;
 };
 
-/// Validates ID-JAGs for the jwt-bearer grant. Thread-safe.
-class IdentityAssertionValidator
+/// Shared trusted issuer checks and replay tracking. Thread-safe.
+class TrustedIssuerValidator
 {
   public:
     static constexpr double MAX_ASSERTION_LIFETIME = 300;
     static constexpr double CLOCK_SKEW_SECONDS = 30;
 
-    /// @p audience is this authorization server's issuer URL; it is the
-    /// expected `aud` unless the configuration overrides it.
-    /// @throws std::invalid_argument when @p config is invalid.
-    IdentityAssertionValidator(IdentityAssertion config, const std::string& audience);
-
-    /// The verified claims of @p assertion. @p client_id must equal its
-    /// `client_id` claim and, when set, @p resource_url its `resource`
-    /// claim; both are checked before the `jti` is consumed.
-    /// @throws IdentityAssertionError.
-    Json validate(const std::string& assertion, const std::string& client_id,
-                  const std::optional<std::string>& resource_url);
-
-    const IdentityAssertion& config() const
+    const TrustedIssuerConfig& config() const
     {
         return config_;
     }
@@ -115,12 +119,18 @@ class IdentityAssertionValidator
     void remember_jti(const std::string& jti, double exp);
     std::size_t jti_cache_size();
 
+  protected:
+    TrustedIssuerValidator(TrustedIssuerConfig config, const std::string& audience, bool workload);
+    Json validate_assertion(const std::string& assertion, const std::string& client_id,
+                            const std::optional<std::string>& resource_url);
+
   private:
+    const bool workload_;
     std::shared_ptr<JWTVerifier> verifier_for(const std::string& issuer);
     std::string discover_jwks_uri(const std::string& issuer);
     void cleanup_expired();
 
-    IdentityAssertion config_;
+    TrustedIssuerConfig config_;
     Json audience_;
     HttpFunction http_;
     std::function<double()> clock_;
@@ -132,6 +142,42 @@ class IdentityAssertionValidator
     std::map<std::string, std::shared_ptr<JWTVerifier>> verifiers_;
     std::map<std::string, std::shared_ptr<std::mutex>> discovery_locks_;
     std::map<std::string, double> discovery_failures_;
+};
+
+/// Validates ID-JAGs for the jwt-bearer grant. Thread-safe.
+class IdentityAssertionValidator : public TrustedIssuerValidator
+{
+  public:
+    /// @p audience is this authorization server's issuer URL; it is the
+    /// expected `aud` unless the configuration overrides it.
+    /// @throws std::invalid_argument when @p config is invalid.
+    IdentityAssertionValidator(IdentityAssertion config, const std::string& audience)
+        : TrustedIssuerValidator(std::move(config), audience, false)
+    {
+    }
+
+    /// The verified claims of @p assertion. @p client_id must equal its
+    /// `client_id` claim and, when set, @p resource_url its `resource`
+    /// claim; both are checked before the `jti` is consumed.
+    /// @throws IdentityAssertionError.
+    Json validate(const std::string& assertion, const std::string& client_id,
+                  const std::optional<std::string>& resource_url)
+    {
+        return validate_assertion(assertion, client_id, resource_url);
+    }
+};
+
+class WorkloadGrantValidator : public TrustedIssuerValidator
+{
+  public:
+    WorkloadGrantValidator(const WorkloadGrant& config, const std::string& audience)
+        : TrustedIssuerValidator(config, audience, true)
+    {
+    }
+    Json validate(const std::string& assertion)
+    {
+        return validate_assertion(assertion, {}, std::nullopt);
+    }
 };
 
 /// @p url without query, fragment and trailing slashes on the path.

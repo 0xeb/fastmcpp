@@ -169,15 +169,18 @@ class ProxyApp
     /// Invoke a tool by name
     /// Tries local tools first, falls back to remote
     client::CallToolResult invoke_tool(const std::string& name, const Json& args,
-                                       bool enforce_timeout = true) const;
+                                       bool enforce_timeout = true,
+                                       std::optional<std::string> version = std::nullopt) const;
 
     /// Read a resource by URI
     /// Tries local resources first, falls back to remote
-    client::ReadResourceResult read_resource(const std::string& uri) const;
+    client::ReadResourceResult
+    read_resource(const std::string& uri, std::optional<std::string> version = std::nullopt) const;
 
     /// Get prompt messages by name
     /// Tries local prompts first, falls back to remote
-    client::GetPromptResult get_prompt(const std::string& name, const Json& args) const;
+    client::GetPromptResult get_prompt(const std::string& name, const Json& args,
+                                       std::optional<std::string> version = std::nullopt) const;
 
     // =========================================================================
     // Client Access

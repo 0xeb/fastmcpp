@@ -85,6 +85,7 @@ struct RemoteServer : ServerCommon
     std::optional<std::string> auth;
     std::optional<double> sse_read_timeout;
     std::optional<int> max_sse_event_size = 1024 * 1024;
+    std::optional<std::string> type;
 };
 
 using Server = std::variant<StdioServer, RemoteServer>;

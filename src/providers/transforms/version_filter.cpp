@@ -1,94 +1,9 @@
 #include "fastmcpp/providers/transforms/version_filter.hpp"
 
-#include <algorithm>
-#include <cctype>
-#include <vector>
+#include "fastmcpp/util/versions.hpp"
 
 namespace fastmcpp::providers::transforms
 {
-
-namespace
-{
-bool is_digits(const std::string& s)
-{
-    return !s.empty() &&
-           std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
-}
-
-std::string strip_leading_zeros(const std::string& s)
-{
-    size_t i = 0;
-    while (i + 1 < s.size() && s[i] == '0')
-        ++i;
-    return s.substr(i);
-}
-
-// Strip a leading 'v' or 'V' prefix when followed by a digit so versions
-// like "v1.2" compare equal to "1.2".
-std::string strip_v_prefix(const std::string& version)
-{
-    if (version.size() >= 2 && (version[0] == 'v' || version[0] == 'V') &&
-        std::isdigit(static_cast<unsigned char>(version[1])))
-        return version.substr(1);
-    return version;
-}
-
-std::vector<std::string> split_version(const std::string& version)
-{
-    const std::string normalized = strip_v_prefix(version);
-    std::vector<std::string> parts;
-    std::string current;
-    for (char c : normalized)
-    {
-        if (c == '.' || c == '-' || c == '_')
-        {
-            if (!current.empty())
-            {
-                parts.push_back(current);
-                current.clear();
-            }
-            continue;
-        }
-        current.push_back(c);
-    }
-    if (!current.empty())
-        parts.push_back(current);
-    return parts;
-}
-
-int compare_token(const std::string& a, const std::string& b)
-{
-    if (a == b)
-        return 0;
-
-    if (is_digits(a) && is_digits(b))
-    {
-        const auto a_norm = strip_leading_zeros(a);
-        const auto b_norm = strip_leading_zeros(b);
-        if (a_norm.size() != b_norm.size())
-            return a_norm.size() < b_norm.size() ? -1 : 1;
-        return a_norm < b_norm ? -1 : 1;
-    }
-
-    return a < b ? -1 : 1;
-}
-
-int compare_versions(const std::string& a, const std::string& b)
-{
-    const auto a_parts = split_version(a);
-    const auto b_parts = split_version(b);
-    const size_t n = std::max(a_parts.size(), b_parts.size());
-    for (size_t i = 0; i < n; ++i)
-    {
-        const std::string& a_tok = i < a_parts.size() ? a_parts[i] : std::string("0");
-        const std::string& b_tok = i < b_parts.size() ? b_parts[i] : std::string("0");
-        int cmp = compare_token(a_tok, b_tok);
-        if (cmp != 0)
-            return cmp;
-    }
-    return 0;
-}
-} // namespace
 
 VersionFilter::VersionFilter(std::optional<std::string> version_gte,
                              std::optional<std::string> version_lt, bool include_unversioned)
@@ -110,9 +25,9 @@ bool VersionFilter::matches(const std::optional<std::string>& version) const
     // When include_unversioned is false, unversioned components are excluded.
     if (!version)
         return include_unversioned_;
-    if (version_gte_ && compare_versions(*version, *version_gte_) < 0)
+    if (version_gte_ && util::versions::compare(*version, *version_gte_) < 0)
         return false;
-    if (version_lt_ && compare_versions(*version, *version_lt_) >= 0)
+    if (version_lt_ && util::versions::compare(*version, *version_lt_) >= 0)
         return false;
     return true;
 }

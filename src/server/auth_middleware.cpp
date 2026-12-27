@@ -62,23 +62,29 @@ std::optional<AuthComponent> find_tool(const FastMCP& app, const std::string& na
     return std::nullopt;
 }
 
-std::optional<AuthComponent> find_resource(const FastMCP& app, const std::string& uri)
+std::optional<AuthComponent> find_resource(const FastMCP& app, const std::string& uri,
+                                           const util::versions::Pin& pin)
 {
-    for (const auto& res : app.list_all_resources())
+    for (const auto& res : app.list_all_resources(pin))
         if (res.uri == uri)
             return AuthComponent{"resource", uri, tag_set(res.tags)};
-    for (const auto& templ : app.list_all_templates())
-        if (templ.match(uri))
-            return AuthComponent{"resource_template", templ.uri_template, tag_set(templ.tags)};
-    return std::nullopt;
+    std::optional<AuthComponent> component;
+    util::versions::Pin best;
+    for (const auto& templ : app.list_all_templates(pin))
+        if (templ.match(uri) && (!component || util::versions::newer(templ.version, best)))
+        {
+            component = AuthComponent{"resource_template", templ.uri_template, tag_set(templ.tags)};
+            best = templ.version;
+        }
+    return component;
 }
 
-std::optional<AuthComponent> find_prompt(const FastMCP& app, const std::string& name)
+std::optional<AuthComponent> find_prompt(const FastMCP& app, const std::string& name,
+                                         const util::versions::Pin& pin = {})
 {
-    for (const auto& [prompt_name, prompt] : app.list_all_prompts())
-        if (prompt_name == name)
-            return AuthComponent{"prompt", name,
-                                 prompt ? tag_set(prompt->tags) : std::set<std::string>{}};
+    for (const auto& prompt : app.list_prompt_components(pin))
+        if (prompt.name == name)
+            return AuthComponent{"prompt", name, tag_set(prompt.tags)};
     return std::nullopt;
 }
 
@@ -255,7 +261,8 @@ void AuthMiddleware::check_resource_access(const MiddlewareContext& ctx)
     const std::string what = "resource '" + uri + "'";
     if (!ctx.server)
         throw AuthorizationError("Authorization failed for " + what + ": missing context");
-    const auto component = find_resource(*ctx.server, uri);
+    const auto component =
+        find_resource(*ctx.server, uri, util::versions::component_pin(params_of(ctx)));
     if (!component)
         throw AuthorizationError("Authorization failed for " + what +
                                  ": not found or not authorized");
@@ -278,7 +285,8 @@ Json AuthMiddleware::on_get_prompt(const MiddlewareContext& ctx, CallNext call_n
     const std::string what = "prompt '" + name + "'";
     if (!ctx.server)
         throw AuthorizationError("Authorization failed for " + what + ": missing context");
-    const auto component = find_prompt(*ctx.server, name);
+    const auto component =
+        find_prompt(*ctx.server, name, util::versions::component_pin(params_of(ctx)));
     if (!component)
         throw AuthorizationError("Authorization failed for " + what +
                                  ": not found or not authorized");

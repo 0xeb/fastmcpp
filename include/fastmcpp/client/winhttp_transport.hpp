@@ -49,6 +49,7 @@ class WinHttpTransport : public HttpRpcTransport
                               bool verify_ssl = true);
 
     ~WinHttpTransport() override;
+    std::unique_ptr<ITransport> new_session() const override;
 
     /// Connect, send and receive timeouts. Defaults mirror the MCP HTTP
     /// guidance used by the cpp-httplib transport: 30 s connect, 5 min read.

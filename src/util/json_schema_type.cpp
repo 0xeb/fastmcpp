@@ -10,6 +10,7 @@
 #include <regex>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -85,6 +86,7 @@ constexpr size_t kMaxCachedPatterns = 256;
 
 struct ConversionState
 {
+    const Json* root = nullptr;
     int depth = 0;
     size_t steps = 0;
 };
@@ -179,25 +181,6 @@ PatternCache& pattern_cache()
 
 SchemaValue convert(const fastmcpp::Json& schema, const fastmcpp::Json& instance,
                     const std::string& path);
-
-SchemaValue convert_union(const std::vector<fastmcpp::Json>& schemas,
-                          const fastmcpp::Json& instance, const std::string& path)
-{
-    std::string last_error;
-    for (const auto& sub : schemas)
-    {
-        try
-        {
-            return convert(sub, instance, path);
-        }
-        catch (const fastmcpp::ValidationError& e)
-        {
-            last_error = e.what();
-        }
-    }
-    throw fastmcpp::ValidationError("No union branch matched at " + path +
-                                    (last_error.empty() ? "" : (": " + last_error)));
-}
 
 void enforce_enum_const(const fastmcpp::Json& schema, const fastmcpp::Json& instance,
                         const std::string& path)
@@ -491,6 +474,98 @@ SchemaValue handle_object(const fastmcpp::Json& schema, const fastmcpp::Json& in
     return out;
 }
 
+const Json& resolve_reference(const std::string& ref)
+{
+    if (ref == "#")
+        return *g_conversion->root;
+    if (ref.rfind("#/", 0) == 0)
+    {
+        try
+        {
+            return g_conversion->root->at(Json::json_pointer(ref.substr(1)));
+        }
+        catch (const Json::exception&)
+        {
+        }
+    }
+    throw ValidationError("Unresolved schema reference: " + ref);
+}
+
+bool annotation(const std::string& key)
+{
+    return key == "title" || key == "description" || key == "default" || key == "examples" ||
+           key == "$defs" || key == "definitions" || key == "$schema" || key == "$id" ||
+           key == "$comment" || key == "deprecated" || key == "readOnly" || key == "writeOnly" ||
+           key == "discriminator";
+}
+
+// Merge object declarations before conversion so each member sees the fields
+// and required names contributed by the others.
+Json merge_objects(const Json& parent, const Json& members)
+{
+    Json merged = {{"type", "object"}, {"properties", Json::object()}};
+    bool object = false;
+    std::vector<const Json*> pending{&parent};
+    std::unordered_set<const Json*> seen;
+    for (const auto& member : members)
+        pending.push_back(&member);
+    while (!pending.empty())
+    {
+        const Json& current = *pending.back();
+        pending.pop_back();
+        if (!seen.insert(&current).second || current == true)
+            continue;
+        if (current == false)
+            return false;
+        if (!current.is_object())
+            return parent;
+        for (const auto& [key, value] : current.items())
+        {
+            if (annotation(key))
+                continue;
+            if (key == "$ref" && value.is_string())
+                pending.push_back(&resolve_reference(value.get<std::string>()));
+            else if (key == "allOf" && value.is_array())
+                for (const auto& sub : value)
+                    pending.push_back(&sub);
+            else if (key == "type" && value == "object")
+                object = true;
+            else if (key == "properties" && value.is_object())
+            {
+                auto& props = merged["properties"];
+                for (const auto& [name, prop] : value.items())
+                {
+                    if (!props.contains(name))
+                        props[name] = prop;
+                    else if (props[name] != prop)
+                    {
+                        auto& prior = props[name];
+                        if (prior.size() == 1 && prior.contains("allOf") &&
+                            prior["allOf"].is_array())
+                            prior["allOf"].push_back(prop);
+                        else
+                            prior = Json{{"allOf", Json::array({prior, prop})}};
+                    }
+                }
+            }
+            else if (key == "required" && value.is_array())
+            {
+                for (const auto& name : value)
+                    merged["required"].push_back(name);
+            }
+            else if (key == "additionalProperties" &&
+                     (value.is_boolean() || value == Json::object()))
+            {
+                if (value == false)
+                    merged[key] = false;
+            }
+            else
+                return parent;
+        }
+    }
+    return object ? merged : parent;
+}
+
 SchemaValue convert(const fastmcpp::Json& schema, const fastmcpp::Json& instance,
                     const std::string& path)
 {
@@ -505,25 +580,91 @@ SchemaValue convert(const fastmcpp::Json& schema, const fastmcpp::Json& instance
         throw fastmcpp::ValidationError("schema=false rejects all values at " + path);
     }
 
-    // Union type via "type": ["a","b"]
-    if (schema.contains("type") && schema["type"].is_array())
+    if (schema.contains("$ref") && schema["$ref"].is_string())
     {
-        std::vector<fastmcpp::Json> branches;
-        for (const auto& t : schema["type"])
-            branches.push_back(fastmcpp::Json{{"type", t}});
-        return convert_union(branches, instance, path);
+        const auto& target = resolve_reference(schema["$ref"].get<std::string>());
+        if (&target == &schema)
+            return instance;
+        return convert(target, instance, path);
     }
 
-    // anyOf/oneOf support
-    if (schema.contains("anyOf") && schema["anyOf"].is_array())
+    for (const auto* keyword : {"anyOf", "oneOf"})
     {
-        std::vector<fastmcpp::Json> branches(schema["anyOf"].begin(), schema["anyOf"].end());
-        return convert_union(branches, instance, path);
+        if (!schema.contains(keyword) || !schema[keyword].is_array())
+            continue;
+        Json parent = schema;
+        parent.erase(keyword);
+        if (parent.contains("properties") && !parent.contains("type"))
+            parent["type"] = "object";
+        bool constrained = false;
+        for (auto it = parent.begin(); it != parent.end(); ++it)
+            if (!annotation(it.key()) && it.key() != "type")
+                constrained = true;
+        std::string last_error;
+        for (const auto& branch : schema[keyword])
+        {
+            try
+            {
+                if (!constrained)
+                    return convert(branch, instance, path);
+                Json combined = parent;
+                combined["allOf"].push_back(branch);
+                return convert(combined, instance, path);
+            }
+            catch (const ValidationError& e)
+            {
+                last_error = e.what();
+                if (g_conversion->steps >= kMaxConversionSteps)
+                    throw;
+            }
+        }
+        throw ValidationError("No union branch matched at " + path + ": " + last_error);
     }
-    if (schema.contains("oneOf") && schema["oneOf"].is_array())
+    if (schema.contains("allOf"))
     {
-        std::vector<fastmcpp::Json> branches(schema["oneOf"].begin(), schema["oneOf"].end());
-        return convert_union(branches, instance, path);
+        Json parent = schema;
+        parent.erase("allOf");
+        const auto& members = schema["allOf"];
+        if (!members.is_array())
+            return convert(parent, instance, path);
+        const Json* single = nullptr;
+        bool simple = true;
+        for (auto it = parent.begin(); it != parent.end(); ++it)
+            if (!annotation(it.key()) && !(it.key() == "type" && *it == "object"))
+                simple = false;
+        for (const auto& member : members)
+        {
+            if (member == false)
+                throw ValidationError("Unsatisfiable allOf at " + path);
+            if (member == true || member == Json::object())
+                continue;
+            if (single)
+                simple = false;
+            single = &member;
+        }
+        if (simple && single && (!single->contains("properties") || single->contains("type")))
+            return convert(*single, instance, path);
+        return convert(merge_objects(parent, members), instance, path);
+    }
+    if (schema.contains("type") && schema["type"].is_array())
+    {
+        Json branch = schema;
+        std::string last_error;
+        for (const auto& t : schema["type"])
+        {
+            if (!t.is_string())
+                continue;
+            branch["type"] = t;
+            try
+            {
+                return convert(branch, instance, path);
+            }
+            catch (const ValidationError& e)
+            {
+                last_error = e.what();
+            }
+        }
+        throw ValidationError("No union branch matched at " + path + ": " + last_error);
     }
 
     // Enum/const pre-check
@@ -559,6 +700,9 @@ SchemaValue convert(const fastmcpp::Json& schema, const fastmcpp::Json& instance
             return handle_object(schema, instance, path);
     }
 
+    if (!schema.contains("type") && schema.contains("properties"))
+        return handle_object(schema, instance, path);
+
     // Fallback: if schema is empty or untyped, return as-is Json
     return instance;
 }
@@ -570,6 +714,7 @@ SchemaValue json_schema_to_value(const fastmcpp::Json& schema, const fastmcpp::J
     check_nesting(schema, "JSON schema");
     check_nesting(instance, "Value");
     ConversionState state;
+    state.root = &schema;
     ConversionState* const outer = g_conversion;
     g_conversion = &state;
     struct Restore

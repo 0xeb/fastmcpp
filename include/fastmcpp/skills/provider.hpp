@@ -73,6 +73,7 @@ class SkillManifestProvider : public providers::Provider, public SkillSource
     std::map<std::string, SkillManifest> validated_manifests() const;
 
   private:
+    std::shared_ptr<const std::map<std::string, SkillManifest>> snapshot() const;
     resources::Resource file_resource(const std::string& path, const SkillManifest& manifest,
                                       const std::string& file_path, const SkillFile& file) const;
     bool is_served(const FastMCP& server, const std::string& path,

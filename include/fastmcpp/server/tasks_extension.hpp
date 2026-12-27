@@ -11,7 +11,9 @@
 ///          `tasks/update`; the tool then runs again with the answers, the same
 ///          multi-round-trip pattern as a foreground call.
 ///
-///          Tasks live in this process (a durable backend is out of scope here).
+///          Callbacks run in this process. Redis can share task status, results
+///          and cancellation across replicas. Route input responses to the
+///          original worker. Queued and interrupted work cannot be replayed.
 ///          The handshake era keeps the SEP-1686 task path.
 
 #include "fastmcpp/server/extension.hpp"
@@ -33,6 +35,18 @@ struct TasksExtensionOptions
     std::chrono::milliseconds poll_interval{std::chrono::seconds(5)};
     /// Worker threads running task legs.
     int concurrency{10};
+
+    /// Optional redis:// or rediss:// endpoint (requires libcurl). Empty uses
+    /// local memory. Redis stores client-visible task snapshots in plaintext,
+    /// never the callback, original arguments or access token. Durability
+    /// depends on Redis persistence. This is not a Python Docket worker queue.
+    std::string redis_url;
+    /// Replicas must share this name, database and principal configuration.
+    std::string redis_name{"fastmcp"};
+    /// Alternative to redis_url for applications supplying a Redis client.
+    /// Accept a vector of binary-safe command arguments and a block timeout,
+    /// return a RESP reply as JSON (null for nil), and throw on errors.
+    std::function<Json(const std::vector<std::string>&, std::chrono::milliseconds)> redis_command;
 };
 
 class TasksExtension : public ServerExtension

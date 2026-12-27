@@ -211,7 +211,7 @@ static fastmcpp::Json convert_mcp_tool_choice_to_openai(const fastmcpp::Json& to
 {
     if (!tool_choice.is_object())
         return fastmcpp::Json();
-    std::string mode = tool_choice.value("mode", "");
+    std::string mode = tool_choice.value("mode", "auto");
     if (mode == "auto" || mode == "required" || mode == "none")
         return mode;
     return fastmcpp::Json();
@@ -316,6 +316,8 @@ static fastmcpp::Json build_openai_messages(const fastmcpp::Json& params)
         for (const auto& tr : extract_blocks_by_type(content, "tool_result"))
         {
             std::string tool_use_id = tr.value("toolUseId", "");
+            if (tr.contains("content") && !extract_blocks_by_type(tr["content"], "audio").empty())
+                throw std::runtime_error("OpenAI does not support audio in tool results");
             std::string text = tr.contains("content") ? join_text_blocks(tr["content"]) : "";
             if (tool_use_id.empty())
                 continue;
@@ -523,10 +525,35 @@ static fastmcpp::Json build_anthropic_messages(const fastmcpp::Json& params)
                     "Anthropic Messages API");
             if (type == "tool_result")
             {
-                // Anthropic expects tool_use_id and string content.
                 std::string tool_use_id = block.value("toolUseId", "");
-                std::string text =
-                    block.contains("content") ? join_text_blocks(block["content"]) : "";
+                auto parts = fastmcpp::Json::array();
+                if (block.contains("content"))
+                    for (const auto& item : normalize_content_to_array(block["content"]))
+                    {
+                        const auto kind = item.value("type", "");
+                        if (kind == "audio")
+                            throw std::runtime_error(
+                                "Anthropic does not support audio in tool results");
+                        if (kind == "text")
+                            parts.push_back({{"type", "text"}, {"text", item.value("text", "")}});
+                        if (kind == "image")
+                        {
+                            auto mime = item.value("mimeType", "");
+                            if (!anthropic_image_mime_ok(mime))
+                                throw std::runtime_error("Unsupported Anthropic image MIME: " +
+                                                         mime);
+                            parts.push_back({{"type", "image"},
+                                             {"source",
+                                              {{"type", "base64"},
+                                               {"media_type", mime},
+                                               {"data", item.value("data", "")}}}});
+                        }
+                    }
+                fastmcpp::Json text = "";
+                if (parts.size() == 1 && parts[0]["type"] == "text")
+                    text = parts[0]["text"];
+                else if (!parts.empty())
+                    text = std::move(parts);
                 if (tool_use_id.empty())
                     continue;
                 blocks.push_back(fastmcpp::Json{{"type", "tool_result"},
@@ -573,13 +600,13 @@ static fastmcpp::Json convert_mcp_tool_choice_to_anthropic(const fastmcpp::Json&
 {
     if (!tool_choice.is_object())
         return fastmcpp::Json();
-    std::string mode = tool_choice.value("mode", "");
+    std::string mode = tool_choice.value("mode", "auto");
     if (mode == "auto")
         return fastmcpp::Json{{"type", "auto"}};
     if (mode == "required")
         return fastmcpp::Json{{"type", "any"}};
     if (mode == "none")
-        return fastmcpp::Json();
+        return fastmcpp::Json{{"type", "none"}};
     return fastmcpp::Json();
 }
 
@@ -596,6 +623,8 @@ static fastmcpp::Json anthropic_response_to_mcp_result(const fastmcpp::Json& res
     std::string stop_reason = "endTurn";
     if (stop == "tool_use")
         stop_reason = "toolUse";
+    else if (stop == "stop_sequence")
+        stop_reason = "stopSequence";
     else if (stop == "max_tokens")
         stop_reason = "maxTokens";
 
@@ -748,7 +777,9 @@ static fastmcpp::Json google_part(const fastmcpp::Json& block,
         if (name == tool_names.end())
             throw std::invalid_argument("No matching ToolUseContent found for tool_use_id '" + id +
                                         "'");
-        fastmcpp::Json response = {{"name", name->second}, {"response", {{"result", text}}}};
+        fastmcpp::Json response = {
+            {"name", name->second},
+            {"response", {{block.value("isError", false) ? "error" : "result", text}}}};
         if (!images.empty())
             response["parts"] = images;
         return fastmcpp::Json{{"functionResponse", response}};

@@ -1,6 +1,7 @@
 #include "pystr.hpp"
 
 #include "case_tables.inc"
+#include "fold_tables.inc"
 
 #include <algorithm>
 #include <cstdint>
@@ -201,6 +202,54 @@ std::string lower(const std::string& text)
     out.reserve(text.size());
     for (std::size_t i = 0; i < units.size(); ++i)
         append_lower(units, i, out);
+    return out;
+}
+
+std::string canonical_casefold(const std::string& text)
+{
+    using namespace case_tables;
+    std::vector<Unit> units;
+    for (const auto u : decode(text))
+    {
+        if (u >= 0xac00 && u <= 0xd7a3)
+        {
+            // Hangul syllables decompose algorithmically into Jamo.
+            const int syllable = u - 0xac00;
+            units.push_back(0x1100 + syllable / 588);
+            units.push_back(0x1161 + (syllable % 588) / 28);
+            if (syllable % 28)
+                units.push_back(0x11a7 + syllable % 28);
+            continue;
+        }
+        const auto* entry =
+            std::lower_bound(std::begin(kFold), std::end(kFold), u,
+                             [](const auto& row, Unit value) { return row[0] < value; });
+        if (entry == std::end(kFold) || (*entry)[0] != u)
+            units.push_back(u);
+        else
+            for (int i = 1; i <= 4 && (*entry)[i]; ++i)
+                units.push_back((*entry)[i]);
+    }
+    const auto combining = [](Unit u)
+    {
+        auto it = std::lower_bound(std::begin(kCombining), std::end(kCombining), u,
+                                   [](const auto& row, Unit value) { return row[0] < value; });
+        return it != std::end(kCombining) && (*it)[0] == u ? (*it)[1] : 0;
+    };
+    for (auto start = units.begin(); start != units.end();)
+    {
+        if (!combining(*start))
+        {
+            ++start;
+            continue;
+        }
+        auto end = std::find_if(start, units.end(), [&](Unit u) { return !combining(u); });
+        std::stable_sort(start, end, [&](Unit a, Unit b) { return combining(a) < combining(b); });
+        start = end;
+    }
+    std::string out;
+    for (auto u : units)
+        encode(u, out);
     return out;
 }
 

@@ -4,7 +4,7 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
 endif()
 # major.minor.patch = upstream fastmcp parity level; optional 4th = local revision.
-project(fastmcpp VERSION 4.2.6.11 LANGUAGES CXX)
+project(fastmcpp VERSION 4.2.11.0 LANGUAGES CXX)
 
 # Empty for a 3-component version, which would expand to FASTMCPP_VERSION_TWEAK=.
 if(NOT DEFINED PROJECT_VERSION_TWEAK OR PROJECT_VERSION_TWEAK STREQUAL "")
@@ -31,6 +31,7 @@ endif()
 
 # Portable https://, using whichever TLS backend libcurl binds to. Off by default
 # because it pulls libcurl into the build.
+option(FASTMCPP_ENABLE_REDIS "Enable direct Redis event log connections via libcurl" OFF)
 option(FASTMCPP_ENABLE_CURL_TRANSPORT "Build the libcurl client transport (all platforms)" OFF)
 # Server-side OAuth: JOSE/JWT verification and signing (CNG on Windows, OpenSSL 3 elsewhere).
 option(FASTMCPP_ENABLE_SERVER_AUTH "Build server-side OAuth (JWT verification, authorization server)" OFF)
@@ -87,6 +88,8 @@ add_library(fastmcpp_core STATIC
     src/server/tasks_extension.cpp
     src/server/subscriptions.cpp
     src/server/events.cpp
+    src/server/redis_events.cpp
+    src/server/redis_connection.cpp
     src/server/completions.cpp
     src/skills/frontmatter.cpp
     src/skills/provider.cpp
@@ -132,6 +135,7 @@ add_library(fastmcpp_core STATIC
     src/client/response_cache.cpp
     src/telemetry.cpp
     src/util/json_schema.cpp
+    src/util/versions.cpp
     src/util/json_schema_type.cpp
     src/util/linear_regex.cpp
     src/util/crypto.cpp
@@ -252,7 +256,7 @@ else()
 endif()
 
 # Optional: libcurl for POST streaming and sampling handlers (modular)
-if(FASTMCPP_ENABLE_POST_STREAMING OR FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS OR FASTMCPP_ENABLE_CURL_TRANSPORT)
+if(FASTMCPP_ENABLE_POST_STREAMING OR FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS OR FASTMCPP_ENABLE_CURL_TRANSPORT OR FASTMCPP_ENABLE_REDIS)
   if(FASTMCPP_FETCH_CURL)
     message(STATUS "FASTMCPP_FETCH_CURL=ON: fetching curl via FetchContent (static-only)")
     include(FetchContent)
@@ -336,6 +340,9 @@ if(FASTMCPP_ENABLE_POST_STREAMING OR FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS OR F
     endif()
     if(FASTMCPP_ENABLE_SAMPLING_HTTP_HANDLERS)
       message(STATUS "libcurl not found; built-in sampling handlers will be unavailable")
+    endif()
+    if(FASTMCPP_ENABLE_REDIS)
+      message(FATAL_ERROR "FASTMCPP_ENABLE_REDIS requires libcurl")
     endif()
     if(FASTMCPP_ENABLE_CURL_TRANSPORT)
       message(FATAL_ERROR "FASTMCPP_ENABLE_CURL_TRANSPORT=ON but libcurl was not found; set FASTMCPP_FETCH_CURL=ON or provide a curl toolchain")

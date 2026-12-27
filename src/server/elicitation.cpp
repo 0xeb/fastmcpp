@@ -240,11 +240,16 @@ fastmcpp::Json get_elicitation_schema(const fastmcpp::Json& base_schema)
     // Normalise required list: fields with defaults are optional.
     if (schema.contains("properties") && schema["properties"].is_object())
     {
-        const auto& props = schema["properties"];
+        auto& props = schema["properties"];
         fastmcpp::Json required = fastmcpp::Json::array();
 
-        for (const auto& [name, prop_schema] : props.items())
+        for (auto& [name, prop_schema] : props.items())
         {
+            if (prop_schema.contains("const"))
+            {
+                prop_schema["enum"] = fastmcpp::Json::array({prop_schema["const"]});
+                prop_schema.erase("const");
+            }
             bool has_default = prop_schema.contains("default");
 
             bool is_nullable =

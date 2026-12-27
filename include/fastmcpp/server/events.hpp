@@ -63,6 +63,61 @@ inline constexpr int kEventsNotFound = -32023;
 inline constexpr int kEventsForbidden = -32024;
 inline constexpr int kEventsResourceExhausted = -32025;
 inline constexpr int kEventsUnsupported = -32026;
+inline constexpr int kCallbackEndpointError = -32027;
+
+using WebhookHeaders = std::map<std::string, std::string>;
+struct WebhookVerificationError : std::invalid_argument
+{
+    using std::invalid_argument::invalid_argument;
+};
+std::string new_webhook_secret();
+WebhookHeaders signed_headers(const std::string& secret, const std::string& message_id,
+                              const std::string& subscription_id, const std::string& body);
+Json verify_webhook(const std::vector<std::string>& secrets, const WebhookHeaders& headers,
+                    const std::string& body, int tolerance = 300);
+Json verify_webhook(const std::string& secret, const WebhookHeaders& headers,
+                    const std::string& body, int tolerance = 300);
+
+struct WebhookDelivery
+{
+    bool sender = true;
+    std::chrono::milliseconds min_ttl{60000}, max_ttl{3600000}, interval{5000},
+        retry_window{600000};
+    double timeout = 5.0;
+    std::optional<std::size_t> max_subscriptions_per_client = 100;
+    std::optional<std::size_t> max_verifications_per_host = 30;
+    /// An application-supplied transport owns HTTPS verification, address
+    /// checks, DNS pinning, timeouts and rejection of redirects.
+    using Post = std::function<std::pair<int, std::string>(
+        const std::string& url, const WebhookHeaders& headers, const std::string& body)>;
+    Post post;
+};
+
+class SourceLog
+{
+  public:
+    virtual ~SourceLog() = default;
+    virtual std::optional<std::string> source_position(const std::string& name) = 0;
+    virtual void save_source_position(const std::string& name, const std::string& position) = 0;
+    virtual bool hold_source(const std::string& name, const std::string& holder,
+                             std::chrono::milliseconds lease) = 0;
+};
+
+/// Long-running sources must return when stop_requested() becomes true.
+struct EventFeed
+{
+    std::string name;
+    std::optional<std::string> position;
+    std::function<bool()> stop_requested;
+    /// Wait until cancellation (true) or timeout (false).
+    std::function<bool(std::chrono::milliseconds)> wait;
+    void save_position(const std::string& value);
+
+  private:
+    friend class EventsExtension;
+    SourceLog* log_ = nullptr;
+};
+using EventSource = std::function<void(EventFeed&)>;
 
 /// One occurrence of an event, as emitted or as a reader reports it.
 ///
@@ -118,7 +173,7 @@ struct EventType
     /// JSON Schema of the subscription arguments: an object schema whose
     /// properties are the arguments (give optional ones a default). Arguments
     /// are validated against it as a function call is, so an undeclared
-    /// argument is rejected. Without it any arguments are accepted as given.
+    /// argument is rejected. Without it no arguments are accepted.
     std::optional<OrderedJson> input_schema;
     /// Decides per subscription and per event what the subscription receives
     /// of it: the data as is, a changed copy, or nullopt to skip it. Receives
@@ -165,12 +220,16 @@ class EventLog
 /// Keeps the last `max_events` events per type in this process. Cursors are
 /// scoped to the process: after a restart a client's old cursor is answered
 /// from the start of the buffer with `truncated`.
-class InMemoryEventLog : public EventLog
+class InMemoryEventLog : public EventLog, public SourceLog
 {
   public:
     /// @throws std::invalid_argument when @p max_events is 0.
     explicit InMemoryEventLog(std::size_t max_events = 1000);
     ~InMemoryEventLog() override;
+    std::optional<std::string> source_position(const std::string& name) override;
+    void save_source_position(const std::string& name, const std::string& position) override;
+    bool hold_source(const std::string& name, const std::string& holder,
+                     std::chrono::milliseconds lease) override;
 
     std::string head(const std::string& name) override;
     void append(const std::string& name, const Event& event) override;
@@ -190,6 +249,8 @@ class InMemoryEventLog : public EventLog
     std::size_t max_events_;
     std::mutex mutex_;
     std::map<std::string, std::unique_ptr<Buffer>> buffers_;
+    std::map<std::string, std::string> positions_;
+    std::map<std::string, std::pair<std::string, std::chrono::steady_clock::time_point>> leases_;
 };
 
 /// Serves event types over SEP-3415 poll and push delivery.
@@ -207,11 +268,20 @@ class EventsExtension : public ServerExtension
         std::size_t emit_buffer = 1000;
         /// Where emitted events are kept; an InMemoryEventLog by default.
         std::shared_ptr<EventLog> log;
+        bool sources = true;
+        std::optional<WebhookDelivery> webhooks;
     };
 
     EventsExtension();
     explicit EventsExtension(Options options);
     ~EventsExtension() override;
+    void add_source(std::string name, EventSource source);
+    void start_workers();
+    void stop_workers();
+    /// Start sources explicitly, even on a server configured with sources=false.
+    /// The caller stops the worker with stop_workers().
+    void run_sources();
+    void deliver_webhooks();
 
     std::string identifier() const override
     {
@@ -259,6 +329,10 @@ class EventsExtension : public ServerExtension
     EventBatch poll(const std::string& name, const EventPoll& poll);
 
   private:
+    struct Workers;
+    std::unique_ptr<Workers> workers_;
+    void launch(bool standalone);
+    Json handle_webhook(const ExtensionRequest& request, bool remove);
     struct Registration;
     struct StreamState;
     class Stream;

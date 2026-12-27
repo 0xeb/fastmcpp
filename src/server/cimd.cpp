@@ -597,16 +597,18 @@ void CIMDAssertionValidator::set_jti_cache_max_size(std::size_t n)
     jti_cache_max_size_ = n;
 }
 
-void CIMDAssertionValidator::remember_jti(const std::string& jti, double exp)
+void CIMDAssertionValidator::remember_jti(const std::string& jti, double exp,
+                                          const std::string& client_id)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    jti_cache_[pyjson::repr(OJ(jti))] = exp;
+    if (jti_cache_[client_id].insert_or_assign(pyjson::repr(OJ(jti)), exp).second)
+        ++jti_total_;
 }
 
 std::size_t CIMDAssertionValidator::jti_cache_size()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return jti_cache_.size();
+    return jti_total_;
 }
 
 void CIMDAssertionValidator::set_clock(std::function<double()> clock)
@@ -619,7 +621,18 @@ void CIMDAssertionValidator::cleanup_expired()
 {
     const double now = clock_();
     for (auto it = jti_cache_.begin(); it != jti_cache_.end();)
-        it = it->second < now ? jti_cache_.erase(it) : std::next(it);
+    {
+        auto& used = it->second;
+        for (auto entry = used.begin(); entry != used.end();)
+            if (entry->second < now)
+            {
+                --jti_total_;
+                entry = used.erase(entry);
+            }
+            else
+                ++entry;
+        it = used.empty() ? jti_cache_.erase(it) : std::next(it);
+    }
 }
 
 void CIMDAssertionValidator::maybe_cleanup()
@@ -795,20 +808,27 @@ void CIMDAssertionValidator::validate_assertion(const std::string& assertion,
     if (!detail::truthy(jti))
         throw std::invalid_argument("Assertion must include jti claim");
     const std::string jti_key = pyjson::repr(OJ(jti));
-    if (const auto it = jti_cache_.find(jti_key); it != jti_cache_.end())
+    if (const auto client = jti_cache_.find(client_id); client != jti_cache_.end())
     {
-        if (it->second > now)
+        const auto it = client->second.find(jti_key);
+        if (it != client->second.end() && it->second > now)
             throw std::invalid_argument("Assertion replay detected: jti " + pyjson::str(OJ(jti)) +
                                         " already used");
-        jti_cache_.erase(it);
     }
-    if (jti_cache_.size() >= jti_cache_max_size_)
+    const auto full = [&]()
+    {
+        const auto it = jti_cache_.find(client_id);
+        return jti_total_ >= kMaxTotal ||
+               (it != jti_cache_.end() && it->second.size() >= jti_cache_max_size_);
+    };
+    if (full())
     {
         cleanup_expired();
-        if (jti_cache_.size() >= jti_cache_max_size_)
+        if (full())
             throw std::invalid_argument("Server overloaded, please retry");
     }
-    jti_cache_[jti_key] = exp_v;
+    if (jti_cache_[client_id].insert_or_assign(jti_key, exp_v).second)
+        ++jti_total_;
 }
 
 #endif

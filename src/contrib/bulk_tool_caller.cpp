@@ -24,7 +24,7 @@ const char* const kCallToolsBulkInput =
     R"json({"type":"object","additionalProperties":false,"properties":{"tool_calls":{"items":{"description":"A class to represent a request to call a tool with specific arguments.","properties":{"tool":{"description":"The name of the tool to call.","type":"string"},"arguments":{"additionalProperties":true,"description":"A dictionary containing the arguments for the tool call.","type":"object"}},"required":["tool","arguments"],"type":"object"},"type":"array"},"continue_on_error":{"default":true,"type":"boolean"}},"required":["tool_calls"]})json";
 
 const char* const kCallToolBulkInput =
-    R"json({"type":"object","additionalProperties":false,"properties":{"tool":{"type":"string","description":"The name of the tool to call."},"tool_arguments":{"items":{"additionalProperties":{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"number"},{"type":"boolean"},{"type":"null"}]},"type":"object"},"type":"array","description":"A list of dictionaries, where each dictionary contains the arguments for an individual run of the tool."},"continue_on_error":{"default":true,"type":"boolean"}},"required":["tool","tool_arguments"]})json";
+    R"json({"type":"object","additionalProperties":false,"properties":{"tool":{"type":"string","description":"The name of the tool to call."},"tool_arguments":{"items":{"additionalProperties":true,"type":"object"},"type":"array","description":"A list of dictionaries, where each dictionary contains the arguments for an individual run of the tool."},"continue_on_error":{"default":true,"type":"boolean"}},"required":["tool","tool_arguments"]})json";
 
 const char* const kServerInfoMetaKey = "io.modelcontextprotocol/serverInfo";
 

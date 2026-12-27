@@ -370,9 +370,34 @@ class PrivateKeyJWTOAuth : public ClientAuth
     bool handle_challenge(const AuthChallenge& challenge) override;
     std::optional<OAuthToken> current_token() const;
 
+  protected:
+    PrivateKeyJWTOAuth(PrivateKeyJWTOptions options, bool bearer_grant);
+
   private:
     std::unique_ptr<OAuth> impl_;
 };
+
+/// The assertion is the grant itself. No registration or client secret is used.
+struct JWTBearerOptions
+{
+    std::string mcp_url;
+    AssertionProvider assertion_provider;
+    std::vector<std::string> scopes;
+    /// Pin the authorization server before asking the platform for a grant.
+    std::optional<std::string> issuer;
+    std::shared_ptr<KeyValueStore> token_storage;
+    /// Providers use independent cache entries unless a shared key is supplied.
+    std::optional<std::string> cache_key;
+    HttpFunction http;
+};
+
+class JWTBearerOAuth : public PrivateKeyJWTOAuth
+{
+  public:
+    explicit JWTBearerOAuth(JWTBearerOptions options);
+};
+
+using JWTBearerOAuthProvider = JWTBearerOAuth;
 
 /// Whether an MCP endpoint appears to require authentication: a GET answered 401/403 or with
 /// WWW-Authenticate, or no connection at all (fastmcp check_if_auth_required).

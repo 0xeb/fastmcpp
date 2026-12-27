@@ -5,6 +5,7 @@
 
 #include "fastmcpp/types.hpp"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -25,6 +26,8 @@ struct RequestNotifier
     std::optional<std::string> min_log_level;
     /// Ends the request's response stream early (resumable streams only).
     std::function<void()> close_stream;
+    /// Shared with a tool's timeout worker, if any.
+    std::shared_ptr<const std::atomic_bool> cancellation;
 };
 
 /// Installs @p notifier for the request this thread is serving, restoring the
@@ -44,6 +47,11 @@ class RequestNotifierScope
 /// The notifier of the request this thread is serving, to re-install on a
 /// worker thread.
 std::shared_ptr<const RequestNotifier> current_request_notifier();
+
+/// True when the caller abandoned this in-flight tools/call or its transport
+/// is shutting down. Long-running synchronous tools should poll at safe points
+/// and return promptly. Cancellation never forcibly terminates a C++ thread.
+bool cancel_requested() noexcept;
 
 /// The lowest log level a request's `_meta` opts in to on the 2026-07-28
 /// era: its `io.modelcontextprotocol/logLevel`, or "none".

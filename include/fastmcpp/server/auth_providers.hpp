@@ -2,7 +2,7 @@
 /// @file auth_providers.hpp
 /// @brief Ready-made auth providers for common identity services: resource
 ///        servers (Keycloak, Supabase, Scalekit, PropelAuth, Descope, WorkOS
-///        AuthKit, Auth0 MCP), OAuth proxies over a provider API (GitHub,
+///        AuthKit, Auth0 MCP, Authplane), OAuth proxies over a provider API (GitHub,
 ///        Google, Discord, Hugging Face, Clerk, WorkOS, Azure / Entra ID) and
 ///        OIDC proxies (Auth0, AWS Cognito, OCI). Needs
 ///        FASTMCPP_ENABLE_SERVER_AUTH=ON.
@@ -183,6 +183,33 @@ class Auth0MCPProvider : public RemoteAuthProvider
   private:
     Auth0MCPProvider(const Auth0MCPOptions& options, const OIDCConfiguration& config);
     std::string issuer_;
+    bool auto_bind_audience_;
+};
+
+struct AuthplaneOptions
+{
+    std::string issuer;
+    std::string base_url;
+    std::optional<std::vector<std::string>> required_scopes;
+    std::optional<std::vector<std::string>> scopes_supported;
+    Json audience = nullptr;
+    std::string algorithm = "ES256";
+    std::optional<std::string> resource_base_url;
+    std::optional<std::string> resource_name;
+    std::optional<std::string> resource_documentation;
+    std::shared_ptr<AuthProvider> token_verifier;
+    HttpFunction http;
+};
+
+/// Authplane resource server. The default verifier accepts bearer tokens only
+/// and binds the audience to the mounted MCP URL unless explicitly configured.
+class AuthplaneAuthProvider : public RemoteAuthProvider
+{
+  public:
+    explicit AuthplaneAuthProvider(AuthplaneOptions options);
+    void set_mcp_path(const std::optional<std::string>& mcp_path) override;
+
+  private:
     bool auto_bind_audience_;
 };
 
@@ -416,6 +443,7 @@ struct ProxyBridgeOptions
     std::optional<IdentityAssertion> identity_assertion;
     /// HTTP client for upstream calls and the token verifier.
     HttpFunction http;
+    std::optional<long long> client_registration_ttl_seconds;
 };
 
 struct GitHubProviderOptions : ProxyBridgeOptions
@@ -703,6 +731,9 @@ class AWSCognitoTokenVerifier : public JWTVerifier
     AWSCognitoTokenVerifier(JWTVerifierOptions options,
                             std::vector<std::string> expected_client_id);
     std::optional<AccessToken> verify_token(const std::string& token) override;
+
+  protected:
+    bool validate_issuer(const Json& issuer) const override;
 
   private:
     std::vector<std::string> expected_client_id_;

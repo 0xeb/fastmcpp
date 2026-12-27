@@ -38,6 +38,11 @@ std::shared_ptr<const RequestNotifier> current_request_notifier()
     return t_notifier;
 }
 
+bool cancel_requested() noexcept
+{
+    return t_notifier && t_notifier->cancellation && t_notifier->cancellation->load();
+}
+
 std::string requested_log_level(const Json& params)
 {
     if (params.is_object() && params.contains("_meta") && params["_meta"].is_object())
@@ -62,7 +67,7 @@ bool log_level_allowed(const RequestNotifier& notifier, const std::string& level
 bool close_request_stream()
 {
     auto notifier = t_notifier;
-    if (!notifier || !notifier->close_stream)
+    if (!notifier || !notifier->close_stream || cancel_requested())
         return false;
     notifier->close_stream();
     return true;
@@ -71,6 +76,8 @@ bool close_request_stream()
 bool send_request_notification(const Json& notification)
 {
     auto notifier = t_notifier;
+    if (cancel_requested())
+        return true;
     if (!notifier || !notifier->send)
         return false;
     if (notification.value("method", std::string()) == "notifications/message")

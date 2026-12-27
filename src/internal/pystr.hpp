@@ -16,6 +16,9 @@ std::string title(const std::string& text);
 /// str.lower(), with the full mappings and final sigma.
 std::string lower(const std::string& text);
 
+/// Canonically decomposed, case-insensitive key for file name comparisons.
+std::string canonical_casefold(const std::string& text);
+
 /// The title a tool without one is listed with: @p name with '_' and '-'
 /// replaced by spaces, then title().
 std::string default_tool_title(const std::string& name);

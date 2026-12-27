@@ -23,7 +23,15 @@ struct PromptArgument
 struct PromptMessage
 {
     std::string role;    // "user", "assistant", "system"
-    std::string content; // Message content
+    std::string content; // Text content
+    std::optional<Json> resource_link;
+
+    Json wire_content() const
+    {
+        if (resource_link)
+            return *resource_link;
+        return Json{{"type", "text"}, {"text", content}};
+    }
 };
 
 /// Result of prompts/get (prompt rendering)
@@ -47,6 +55,8 @@ struct Prompt
     fastmcpp::TaskSupport task_support{fastmcpp::TaskSupport::Forbidden}; // SEP-1686 task mode
     std::vector<std::string> tags;                 // `_meta.fastmcp.tags`, restrict_tag()
     std::vector<fastmcpp::server::AuthCheck> auth; // Denied callers see no such prompt
+
+    std::vector<std::string> available_versions;
 
     // Legacy constructor for backwards compatibility
     Prompt() = default;

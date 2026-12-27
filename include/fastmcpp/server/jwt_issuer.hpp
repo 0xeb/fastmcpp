@@ -55,7 +55,8 @@ class JWTIssuer
     std::string
     issue_refresh_token(const std::string& client_id, const std::vector<std::string>& scopes,
                         const std::string& jti, long long expires_in,
-                        const std::optional<Json>& upstream_claims = std::nullopt) const;
+                        const std::optional<Json>& upstream_claims = std::nullopt,
+                        const std::optional<std::string>& grant_id = std::nullopt) const;
 
     /// The claims of @p token after checking the signature, `token_use`
     /// (absent means "access"), expiry, issuer and audience.

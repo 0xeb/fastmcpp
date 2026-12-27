@@ -292,9 +292,9 @@ void platform_fetch(const Attempt& a, const Sink& sink)
                                           static_cast<INTERNET_PORT>(a.port), 0));
     if (!connection.h)
         winhttp_fail("WinHttpConnect");
-    WinHandle request(::WinHttpOpenRequest(connection.h, L"GET", widen(a.path).c_str(), nullptr,
-                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                           WINHTTP_FLAG_SECURE));
+    WinHandle request(::WinHttpOpenRequest(connection.h, a.post_body ? L"POST" : L"GET",
+                                           widen(a.path).c_str(), nullptr, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
     if (!request.h)
         winhttp_fail("WinHttpOpenRequest");
 
@@ -323,8 +323,9 @@ void platform_fetch(const Attempt& a, const Sink& sink)
                                    static_cast<DWORD>(header_block.size()),
                                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
 
-    if (!::WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA,
-                              0, 0, 0))
+    auto* data = a.post_body ? const_cast<char*>(a.post_body->data()) : nullptr;
+    const auto size = a.post_body ? static_cast<DWORD>(a.post_body->size()) : 0;
+    if (!::WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, data, size, size, 0))
         winhttp_fail("WinHttpSendRequest");
     if (!::WinHttpReceiveResponse(request.h, nullptr))
         winhttp_fail("WinHttpReceiveResponse");
@@ -495,7 +496,15 @@ void platform_fetch(const Attempt& a, const Sink& sink)
     if (headers)
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
 
-    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    if (a.post_body)
+    {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, a.post_body->data());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE,
+                         static_cast<curl_off_t>(a.post_body->size()));
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(a.timeout * 1000));
+    }
+    else
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
@@ -585,13 +594,13 @@ std::vector<std::string> resolve_hostname(const std::string& hostname, int port)
     return unique;
 }
 
-ValidatedURL validate_url(const std::string& url, bool require_path)
+static ValidatedURL validate_target(const std::string& url, bool require_path, bool direct)
 {
     pyurl::ParseResult parsed;
     std::optional<int> port;
     try
     {
-        parsed = pyurl::urlparse(url);
+        parsed = direct ? pyurl::urlsplit(url) : pyurl::urlparse(url);
         port = pyurl::port(parsed);
     }
     catch (const std::invalid_argument& e)
@@ -615,7 +624,7 @@ ValidatedURL validate_url(const std::string& url, bool require_path)
     v.port = *port;
     v.path = parsed.path + (parsed.query.empty() ? "" : "?" + parsed.query);
 
-    if (Settings::from_env().ssrf_trust_proxy)
+    if (!direct && Settings::from_env().ssrf_trust_proxy)
     {
         v.proxy_url = configured_proxy_url();
         if (!v.proxy_url)
@@ -640,7 +649,18 @@ ValidatedURL validate_url(const std::string& url, bool require_path)
     return v;
 }
 
+ValidatedURL validate_url(const std::string& url, bool require_path)
+{
+    return validate_target(url, require_path, false);
+}
+
 SSRFFetchResponse ssrf_safe_fetch_response(const std::string& url, FetchOptions options)
+{
+    return detail::checked_request(url, std::move(options), std::nullopt);
+}
+
+SSRFFetchResponse detail::checked_request(const std::string& url, FetchOptions options,
+                                          std::optional<std::string> post_body)
 {
     const auto deadline =
         Clock::now() +
@@ -648,9 +668,10 @@ SSRFFetchResponse ssrf_safe_fetch_response(const std::string& url, FetchOptions 
     const auto remaining = [&]
     { return std::chrono::duration<double>(deadline - Clock::now()).count(); };
 
-    const ValidatedURL validated =
-        run_until<ValidatedURL>(deadline, url, [url, require = options.require_path]
-                                { return validate_url(url, require); });
+    // Webhook URLs supplied by subscribers must always use the checked address.
+    const ValidatedURL validated = run_until<ValidatedURL>(
+        deadline, url, [url, require = options.require_path, direct = post_body.has_value()]
+        { return validate_target(url, require, direct); });
 
     std::vector<Attempt> attempts;
     const auto base_headers = [&](bool pinned)
@@ -703,6 +724,7 @@ SSRFFetchResponse ssrf_safe_fetch_response(const std::string& url, FetchOptions 
         if (left <= 0)
             throw SSRFFetchError("Overall timeout exceeded: " + url);
         attempt.timeout = std::min(options.timeout, left);
+        attempt.post_body = post_body;
 
         SSRFFetchResponse response;
         Sink sink;

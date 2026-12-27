@@ -1,5 +1,6 @@
 #include "fastmcpp/skills/skill.hpp"
 
+#include "../internal/pystr.hpp"
 #include "fastmcpp/util/crypto.hpp"
 
 #include <algorithm>
@@ -190,10 +191,30 @@ void validate_files(const std::map<std::string, std::uint64_t>& sizes)
     if (!sizes.count("SKILL.md"))
         throw ValidationError("A skill must contain SKILL.md");
     validate_limits(sizes.size(), total);
+    std::map<std::string, std::string> paths;
     for (const auto& [path, _] : sizes)
-        for (auto slash = path.find('/'); slash != std::string::npos;
-             slash = path.find('/', slash + 1))
-            if (sizes.count(path.substr(0, slash)))
+    {
+        std::istringstream parts(path);
+        std::string key, part;
+        while (std::getline(parts, part, '/'))
+        {
+            part.erase(part.find_last_not_of(". ") + 1);
+            if (part.empty())
+                throw ValidationError("Skill file path contains an invalid segment: '" + path +
+                                      "'");
+            if (!key.empty())
+                key += '/';
+            key += internal::pystr::canonical_casefold(part);
+        }
+        auto [it, inserted] = paths.emplace(key, path);
+        if (!inserted)
+            throw ValidationError("Skill files '" + it->second + "' and '" + path +
+                                  "' would be the same file on some file systems");
+    }
+    for (const auto& [key, path] : paths)
+        for (auto slash = key.find('/'); slash != std::string::npos;
+             slash = key.find('/', slash + 1))
+            if (paths.count(key.substr(0, slash)))
                 throw ValidationError("Skill file is also used as a directory: '" + path + "'");
 }
 
@@ -293,8 +314,7 @@ parse_resource_uri(const std::string& uri)
         if (!raw.empty())
         {
             auto segment = percent_decode(raw);
-            if (segment == "." || segment == ".." || segment.find('/') != std::string::npos ||
-                segment.find('\\') != std::string::npos)
+            if (segment == "." || segment == "..")
                 throw ValidationError("resource URI path contains an invalid segment");
             segments.push_back(std::move(segment));
         }
@@ -341,6 +361,9 @@ void MCPSkill::validate() const
             !std::equal(skill_path.begin(), skill_path.end(), r_path.begin()))
             throw ValidationError(
                 "every resource URI must identify a file within the skill directory");
+        for (auto i = skill_path.size(); i < r_path.size(); ++i)
+            if (r_path[i].find_first_of("/\\") != std::string::npos)
+                throw ValidationError("resource URI path contains an invalid segment");
     }
 }
 

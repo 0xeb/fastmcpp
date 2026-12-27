@@ -552,8 +552,6 @@ class Parser
                 throw YamlError("expected chomping or indentation indicators");
         }
         std::size_t block_indent = explicit_indent ? parent_indent + explicit_indent : 0;
-        // The frontmatter body ends without a line break, so the last line of
-        // the document is unterminated: it contributes no trailing newline.
         std::vector<std::string> body;
         bool last_terminated = false;
         while (!at_end())
@@ -1130,7 +1128,7 @@ Json parse_frontmatter(std::string_view content)
     std::string text(content);
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0)
         text.erase(0, 3);
-    // \A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z), non-greedy.
+    // \A---\r?\n(.*?\r?\n)---(?:\r?\n|\Z), non-greedy.
     std::size_t start = 0;
     if (text.compare(0, 4, "---\n") == 0)
         start = 4;
@@ -1152,7 +1150,7 @@ Json parse_frontmatter(std::string_view content)
         if (after == text.size() || text.compare(after, 1, "\n") == 0 ||
             text.compare(after, 2, "\r\n") == 0)
         {
-            body_end = p;
+            body_end = q + 1;
             break;
         }
     }

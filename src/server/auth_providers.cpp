@@ -267,6 +267,7 @@ OAuthProxyOptions proxy_bridge_options(const ProxyBridgeOptions& o)
     p.token_expiry_threshold_seconds = o.token_expiry_threshold_seconds;
     p.enable_cimd = o.enable_cimd;
     p.identity_assertion = o.identity_assertion;
+    p.client_registration_ttl_seconds = o.client_registration_ttl_seconds;
     p.http = o.http;
     return p;
 }
@@ -536,6 +537,69 @@ std::vector<CustomRoute> Auth0MCPProvider::get_routes(const std::optional<std::s
     routes.push_back(
         forwarded_metadata_route({issuer_ + "/.well-known/oauth-authorization-server"}, "Auth0"));
     return routes;
+}
+
+// ================================================================== Authplane
+
+namespace
+{
+class BearerOnlyJWTVerifier final : public JWTVerifier
+{
+  public:
+    using JWTVerifier::JWTVerifier;
+
+    std::optional<AccessToken> load_access_token(const std::string& token) override
+    {
+        auto access = JWTVerifier::load_access_token(token);
+        if (access && access->claims.contains("cnf"))
+            return std::nullopt;
+        return access;
+    }
+};
+} // namespace
+
+AuthplaneAuthProvider::AuthplaneAuthProvider(AuthplaneOptions o)
+    : RemoteAuthProvider(
+          [&]() -> std::shared_ptr<AuthProvider>
+          {
+              if (o.token_verifier)
+                  return o.token_verifier;
+              if (o.algorithm != "ES256" && o.algorithm != "RS256")
+                  throw std::invalid_argument("Authplane requires ES256 or RS256");
+              JWTVerifierOptions v;
+              const auto issuer = rstrip_slash(o.issuer);
+              v.jwks_uri = issuer + "/.well-known/jwks.json";
+              v.issuer = issuer;
+              v.audience = o.audience;
+              v.algorithm = o.algorithm;
+              v.required_scopes = scopes_of(o.required_scopes);
+              v.http = o.http;
+              return std::make_shared<BearerOnlyJWTVerifier>(v);
+          }(),
+          {normalize_http_url(rstrip_slash(o.issuer), true)}, rstrip_slash(o.base_url),
+          [&]
+          {
+              RemoteAuthOptions r;
+              r.resource_base_url = o.resource_base_url;
+              r.resource_name = o.resource_name;
+              r.resource_documentation = o.resource_documentation;
+              r.required_scopes = scopes_of(o.required_scopes);
+              r.scopes_supported = scopes_of(o.scopes_supported);
+              if (!r.scopes_supported && r.required_scopes && !r.required_scopes->empty())
+                  r.scopes_supported = r.required_scopes;
+              return r;
+          }()),
+      auto_bind_audience_(!o.token_verifier && o.audience.is_null())
+{
+}
+
+void AuthplaneAuthProvider::set_mcp_path(const std::optional<std::string>& mcp_path)
+{
+    RemoteAuthProvider::set_mcp_path(mcp_path);
+    const auto url = resource_url(this->mcp_path());
+    if (auto_bind_audience_ && url)
+        if (auto* jwt = dynamic_cast<JWTVerifier*>(token_verifier().get()))
+            jwt->set_audience(*url);
 }
 
 // ================================================================== AuthKit
@@ -2046,6 +2110,7 @@ OIDCProxyOptions oidc_bridge_options(const T& o)
     p.token_expiry_threshold_seconds = o.token_expiry_threshold_seconds;
     p.enable_cimd = o.enable_cimd;
     p.identity_assertion = o.identity_assertion;
+    p.client_registration_ttl_seconds = o.client_registration_ttl_seconds;
     p.timeout_seconds = o.timeout_seconds;
     p.http = o.http;
     p.required_scopes = scopes_or(o.required_scopes, {"openid"});
@@ -2097,6 +2162,18 @@ AWSCognitoTokenVerifier::AWSCognitoTokenVerifier(JWTVerifierOptions options,
           }()),
       expected_client_id_(std::move(expected_client_id))
 {
+}
+
+bool AWSCognitoTokenVerifier::validate_issuer(const Json& issuer) const
+{
+    if (JWTVerifier::validate_issuer(issuer))
+        return true;
+    const std::string prefix = "https://cognito-idp.";
+    if (!options().issuer.is_string())
+        return false;
+    const auto original = options().issuer.get<std::string>();
+    return starts_with(original, prefix) &&
+           issuer == "https://issuer-cognito-idp." + original.substr(prefix.size());
 }
 
 std::optional<AccessToken> AWSCognitoTokenVerifier::verify_token(const std::string& token)

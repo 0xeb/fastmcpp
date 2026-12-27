@@ -65,8 +65,7 @@ struct Errors
 void check_trusted_issuers(const std::vector<std::string>& v, Errors& errs)
 {
     if (v.empty())
-        errs.value_error("trusted_issuers", "identity_assertion.trusted_issuers must not be empty",
-                         OJ(v));
+        errs.value_error("trusted_issuers", "trusted_issuers must not be empty", OJ(v));
     else if (std::any_of(v.begin(), v.end(), is_blank))
         errs.value_error("trusted_issuers", "trusted_issuers entries must be non-empty strings",
                          OJ(v));
@@ -75,12 +74,13 @@ void check_trusted_issuers(const std::vector<std::string>& v, Errors& errs)
 void check_algorithm(const std::optional<std::string>& v, Errors& errs)
 {
     if (v && !is_supported(*v))
-        errs.value_error("algorithm",
-                         "Unsupported algorithm " + pyurl::py_repr(*v) +
-                             " for identity assertion: trusted issuers are verified via JWKS, so "
-                             "algorithm must be one of " +
-                             supported_list(),
-                         OJ(*v));
+        errs.value_error(
+            "algorithm",
+            "Unsupported algorithm " + pyurl::py_repr(*v) +
+                " for assertion verification: trusted issuers are verified via JWKS, so "
+                "algorithm must be one of " +
+                supported_list(),
+            OJ(*v));
 }
 
 void check_algorithms(const std::optional<std::map<std::string, std::string>>& v, const OJ& input,
@@ -261,7 +261,7 @@ double monotonic_now()
 
 // ================================================================== IdentityAssertion
 
-void IdentityAssertion::validate() const
+void TrustedIssuerConfig::validate() const
 {
     Errors errs;
     check_trusted_issuers(trusted_issuers, errs);
@@ -271,7 +271,7 @@ void IdentityAssertion::validate() const
     errs.raise();
 }
 
-IdentityAssertion IdentityAssertion::from_json(const OJ& data)
+IdentityAssertion TrustedIssuerConfig::from_json(const OJ& data)
 {
     Errors errs;
     if (!data.is_object())
@@ -315,11 +315,24 @@ IdentityAssertion IdentityAssertion::from_json(const OJ& data)
     return c;
 }
 
+WorkloadGrant WorkloadGrant::from_json(const OJ& data)
+{
+    WorkloadGrant config;
+    static_cast<TrustedIssuerConfig&>(config) = TrustedIssuerConfig::from_json(data);
+    if (data.contains("scopes") && !data["scopes"].is_null())
+    {
+        Errors errors;
+        config.scopes = list_field(data["scopes"], "scopes", errors);
+        errors.raise();
+    }
+    return config;
+}
+
 // ================================================================== validator
 
-IdentityAssertionValidator::IdentityAssertionValidator(IdentityAssertion config,
-                                                       const std::string& audience)
-    : config_(std::move(config)),
+TrustedIssuerValidator::TrustedIssuerValidator(IdentityAssertion config,
+                                               const std::string& audience, bool workload)
+    : workload_(workload), config_(std::move(config)),
       http_(client::auth::default_http_function(true, std::chrono::seconds(10))),
       clock_(detail::now_seconds), monotonic_(monotonic_now)
 {
@@ -334,52 +347,52 @@ IdentityAssertionValidator::IdentityAssertionValidator(IdentityAssertion config,
     last_cleanup_ = monotonic_();
 }
 
-void IdentityAssertionValidator::set_http(HttpFunction http)
+void TrustedIssuerValidator::set_http(HttpFunction http)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     http_ = std::move(http);
     verifiers_.clear();
 }
 
-void IdentityAssertionValidator::set_clock(std::function<double()> clock)
+void TrustedIssuerValidator::set_clock(std::function<double()> clock)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     clock_ = clock ? std::move(clock) : std::function<double()>(detail::now_seconds);
 }
 
-void IdentityAssertionValidator::set_monotonic_clock(std::function<double()> clock)
+void TrustedIssuerValidator::set_monotonic_clock(std::function<double()> clock)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     monotonic_ = clock ? std::move(clock) : std::function<double()>(monotonic_now);
     last_cleanup_ = monotonic_();
 }
 
-void IdentityAssertionValidator::set_jti_cache_max_size(std::size_t n)
+void TrustedIssuerValidator::set_jti_cache_max_size(std::size_t n)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     jti_cache_max_size_ = n;
 }
 
-void IdentityAssertionValidator::remember_jti(const std::string& jti, double exp)
+void TrustedIssuerValidator::remember_jti(const std::string& jti, double exp)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     jti_cache_[jti] = exp;
 }
 
-std::size_t IdentityAssertionValidator::jti_cache_size()
+std::size_t TrustedIssuerValidator::jti_cache_size()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return jti_cache_.size();
 }
 
-void IdentityAssertionValidator::cleanup_expired()
+void TrustedIssuerValidator::cleanup_expired()
 {
     const double now = clock_();
     for (auto it = jti_cache_.begin(); it != jti_cache_.end();)
         it = it->second < now ? jti_cache_.erase(it) : std::next(it);
 }
 
-std::string IdentityAssertionValidator::discover_jwks_uri(const std::string& issuer)
+std::string TrustedIssuerValidator::discover_jwks_uri(const std::string& issuer)
 {
     std::shared_ptr<std::mutex> issuer_lock;
     HttpFunction http;
@@ -424,6 +437,8 @@ std::string IdentityAssertionValidator::discover_jwks_uri(const std::string& iss
     if (!body.is_object())
         throw IdentityAssertionError("OIDC discovery document for issuer " +
                                      pyurl::py_repr(issuer) + " is not a JSON object");
+    if (workload_ && (!body.contains("issuer") || body["issuer"] != issuer))
+        throw IdentityAssertionError("OIDC discovery document names a different issuer");
     const auto it = body.find("jwks_uri");
     if (it == body.end() || !it->is_string() || it->get<std::string>().empty())
         throw IdentityAssertionError("OIDC discovery document for issuer " +
@@ -431,7 +446,7 @@ std::string IdentityAssertionValidator::discover_jwks_uri(const std::string& iss
     return it->get<std::string>();
 }
 
-std::shared_ptr<JWTVerifier> IdentityAssertionValidator::verifier_for(const std::string& issuer)
+std::shared_ptr<JWTVerifier> TrustedIssuerValidator::verifier_for(const std::string& issuer)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -460,9 +475,9 @@ std::shared_ptr<JWTVerifier> IdentityAssertionValidator::verifier_for(const std:
     return verifier;
 }
 
-Json IdentityAssertionValidator::validate(const std::string& assertion,
-                                          const std::string& client_id,
-                                          const std::optional<std::string>& resource_url)
+Json TrustedIssuerValidator::validate_assertion(const std::string& assertion,
+                                                const std::string& client_id,
+                                                const std::optional<std::string>& resource_url)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -486,8 +501,9 @@ Json IdentityAssertionValidator::validate(const std::string& assertion,
     if (!header.is_object())
         throw IdentityAssertionError("Assertion JOSE header must be a JSON object");
     const OJ typ = header.contains("typ") ? OJ(header["typ"]) : OJ(nullptr);
-    if (typ != ID_JAG_TYP)
-        throw IdentityAssertionError(std::string("Assertion typ must be '") + ID_JAG_TYP +
+    const char* expected_typ = workload_ ? WAG_TYP : ID_JAG_TYP;
+    if (typ != expected_typ)
+        throw IdentityAssertionError(std::string("Assertion typ must be '") + expected_typ +
                                      "', got " + pyjson::repr(typ));
 
     OJ unverified;
@@ -554,32 +570,38 @@ Json IdentityAssertionValidator::validate(const std::string& assertion,
                 pyjson::repr(OJ(std::vector<std::string>(missing.begin(), missing.end()))));
     }
 
-    const OJ assertion_client = claims.contains("client_id") ? claims["client_id"] : OJ(nullptr);
-    if (!pyjson::truthy(assertion_client) || assertion_client != client_id)
-        throw IdentityAssertionError("Assertion client_id " + pyjson::repr(assertion_client) +
-                                     " does not match authenticated client " +
-                                     pyurl::py_repr(client_id));
-    if (resource_url)
+    if (!workload_)
     {
-        const OJ resource = claims.contains("resource") ? claims["resource"] : OJ(nullptr);
-        if (!resource.is_string() || resource.get<std::string>().empty())
-            throw IdentityAssertionError("Assertion is missing resource claim");
-        const std::string claimed = resource.get<std::string>();
-        const bool matches =
-            server_url_has_query(*resource_url)
-                ? rstrip_slash(claimed) == rstrip_slash(*resource_url)
-                : normalize_resource_url(claimed) == normalize_resource_url(*resource_url);
-        if (!matches)
-            throw IdentityAssertionError("Assertion resource " + pyurl::py_repr(claimed) +
-                                         " does not match this server " +
-                                         pyurl::py_repr(*resource_url));
+        const OJ assertion_client =
+            claims.contains("client_id") ? claims["client_id"] : OJ(nullptr);
+        if (!pyjson::truthy(assertion_client) || assertion_client != client_id)
+            throw IdentityAssertionError("Assertion client_id " + pyjson::repr(assertion_client) +
+                                         " does not match authenticated client " +
+                                         pyurl::py_repr(client_id));
+        if (resource_url)
+        {
+            const OJ resource = claims.contains("resource") ? claims["resource"] : OJ(nullptr);
+            if (!resource.is_string() || resource.get<std::string>().empty())
+                throw IdentityAssertionError("Assertion is missing resource claim");
+            const std::string claimed = resource.get<std::string>();
+            const bool matches =
+                server_url_has_query(*resource_url)
+                    ? rstrip_slash(claimed) == rstrip_slash(*resource_url)
+                    : normalize_resource_url(claimed) == normalize_resource_url(*resource_url);
+            if (!matches)
+                throw IdentityAssertionError("Assertion resource " + pyurl::py_repr(claimed) +
+                                             " does not match this server " +
+                                             pyurl::py_repr(*resource_url));
+        }
     }
 
     const OJ jti_v = claims.contains("jti") ? claims["jti"] : OJ(nullptr);
     if (!jti_v.is_string() || jti_v.get<std::string>().empty())
         throw IdentityAssertionError("Assertion must include a string jti claim");
     const std::string jti = jti_v.get<std::string>();
-    const auto cached = jti_cache_.find(jti);
+    const std::string replay_key =
+        workload_ ? Json::array({iss.get<std::string>(), jti}).dump() : jti;
+    const auto cached = jti_cache_.find(replay_key);
     if (cached != jti_cache_.end() && cached->second > now)
         throw IdentityAssertionError("Assertion replay detected: jti " + jti + " reused");
     if (cached == jti_cache_.end() && jti_cache_.size() >= jti_cache_max_size_)
@@ -588,7 +610,7 @@ Json IdentityAssertionValidator::validate(const std::string& assertion,
         if (jti_cache_.size() >= jti_cache_max_size_)
             throw IdentityAssertionError("Server overloaded, please retry");
     }
-    jti_cache_[jti] = *exp;
+    jti_cache_[replay_key] = *exp;
     return access_token->claims;
 }
 

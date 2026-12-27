@@ -7,6 +7,7 @@
 #include "fastmcpp/resources/resource.hpp"
 #include "fastmcpp/resources/template.hpp"
 #include "fastmcpp/tools/tool.hpp"
+#include "fastmcpp/util/component_index.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -81,9 +82,9 @@ class Provider
         visibility_->reset();
     }
 
-    std::vector<tools::Tool> list_tools_transformed() const
+    std::vector<tools::Tool> list_tools_transformed(const util::versions::Pin& pin = {}) const
     {
-        transforms::ListToolsNext chain = [this]() { return list_tools(); };
+        transforms::ListToolsNext chain = [this, pin]() { return list_tools_for_pin(pin); };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -113,10 +114,22 @@ class Provider
         return result;
     }
 
-    std::optional<tools::Tool> get_tool_transformed(const std::string& name) const
+    std::optional<tools::Tool> get_tool_transformed(const std::string& name,
+                                                    const util::versions::Pin& pin = {}) const
     {
-        transforms::GetToolNext chain = [this](const std::string& tool_name)
-        { return get_tool(tool_name); };
+        transforms::GetToolNext chain = [this, pin](const std::string& tool_name)
+        {
+            auto tool = get_tool(tool_name);
+            if (!pin || !tool || util::versions::compare(tool->version(), pin) == 0)
+                return tool;
+            tool.reset();
+            for (const auto& candidate : list_tools_for_pin(pin))
+                if (candidate.name() == tool_name &&
+                    util::versions::compare(candidate.version(), pin) == 0 &&
+                    (!tool || util::versions::newer(candidate.version(), tool->version())))
+                    tool = candidate;
+            return tool;
+        };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -131,9 +144,10 @@ class Provider
         return tool;
     }
 
-    std::vector<resources::Resource> list_resources_transformed() const
+    std::vector<resources::Resource>
+    list_resources_transformed(const util::versions::Pin& pin = {}) const
     {
-        transforms::ListResourcesNext chain = [this]() { return list_resources(); };
+        transforms::ListResourcesNext chain = [this, pin]() { return list_resources_for_pin(pin); };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -142,10 +156,15 @@ class Provider
         return chain();
     }
 
-    std::optional<resources::Resource> get_resource_transformed(const std::string& uri) const
+    std::optional<resources::Resource>
+    get_resource_transformed(const std::string& uri, const util::versions::Pin& pin = {}) const
     {
-        transforms::GetResourceNext chain = [this](const std::string& res_uri)
-        { return get_resource(res_uri); };
+        transforms::GetResourceNext chain = [this, pin](const std::string& res_uri)
+        {
+            return util::versions::select_variant(
+                get_resource(res_uri), pin, [this, pin] { return list_resources_for_pin(pin); },
+                [&](const auto& res) { return res.uri == res_uri; });
+        };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -158,10 +177,15 @@ class Provider
     /// Whether a concrete resource exists at `uri` once every transform except visibility is
     /// applied. Together with get_resource_transformed() this tells a hidden resource apart from
     /// a missing one, so a hidden resource is not served by a template matching the same URI.
-    bool has_resource_ignoring_visibility(const std::string& uri) const
+    bool has_resource_ignoring_visibility(const std::string& uri,
+                                          const util::versions::Pin& pin = {}) const
     {
-        transforms::GetResourceNext chain = [this](const std::string& res_uri)
-        { return get_resource(res_uri); };
+        transforms::GetResourceNext chain = [this, pin](const std::string& res_uri)
+        {
+            return util::versions::select_variant(
+                get_resource(res_uri), pin, [this, pin] { return list_resources_for_pin(pin); },
+                [&](const auto& res) { return res.uri == res_uri; });
+        };
         for (const auto& transform : transforms_)
         {
             if (std::dynamic_pointer_cast<transforms::Visibility>(transform))
@@ -173,10 +197,11 @@ class Provider
         return chain(uri).has_value();
     }
 
-    std::vector<resources::ResourceTemplate> list_resource_templates_transformed() const
+    std::vector<resources::ResourceTemplate>
+    list_resource_templates_transformed(const util::versions::Pin& pin = {}) const
     {
-        transforms::ListResourceTemplatesNext chain = [this]()
-        { return list_resource_templates(); };
+        transforms::ListResourceTemplatesNext chain = [this, pin]()
+        { return list_resource_templates_for_pin(pin); };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -186,10 +211,22 @@ class Provider
     }
 
     std::optional<resources::ResourceTemplate>
-    get_resource_template_transformed(const std::string& uri) const
+    get_resource_template_transformed(const std::string& uri,
+                                      const util::versions::Pin& pin = {}) const
     {
-        transforms::GetResourceTemplateNext chain = [this](const std::string& templ_uri)
-        { return get_resource_template(templ_uri); };
+        transforms::GetResourceTemplateNext chain = [this, pin](const std::string& templ_uri)
+        {
+            auto direct = get_resource_template(templ_uri);
+            if (!direct || !pin || direct->version == pin)
+                return direct;
+            auto templ = util::versions::select_variant(
+                std::move(direct), pin,
+                [this, pin] { return list_resource_templates_for_pin(pin); },
+                [&](const auto& item) { return item.match(templ_uri).has_value(); });
+            if (templ && templ->proxy)
+                templ->bind_proxy_uri(templ_uri);
+            return templ;
+        };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -199,9 +236,9 @@ class Provider
         return chain(uri);
     }
 
-    std::vector<prompts::Prompt> list_prompts_transformed() const
+    std::vector<prompts::Prompt> list_prompts_transformed(const util::versions::Pin& pin = {}) const
     {
-        transforms::ListPromptsNext chain = [this]() { return list_prompts(); };
+        transforms::ListPromptsNext chain = [this, pin]() { return list_prompts_for_pin(pin); };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -210,10 +247,15 @@ class Provider
         return chain();
     }
 
-    std::optional<prompts::Prompt> get_prompt_transformed(const std::string& name) const
+    std::optional<prompts::Prompt> get_prompt_transformed(const std::string& name,
+                                                          const util::versions::Pin& pin = {}) const
     {
-        transforms::GetPromptNext chain = [this](const std::string& prompt_name)
-        { return get_prompt(prompt_name); };
+        transforms::GetPromptNext chain = [this, pin](const std::string& prompt_name)
+        {
+            return util::versions::select_variant(
+                get_prompt(prompt_name), pin, [this, pin] { return list_prompts_for_pin(pin); },
+                [&](const auto& prompt) { return prompt.name == prompt_name; });
+        };
         for (const auto& transform : transforms_)
         {
             auto next = chain;
@@ -221,6 +263,11 @@ class Provider
             { return transform->get_prompt(prompt_name, next); };
         }
         return chain(name);
+    }
+
+    virtual std::vector<tools::Tool> list_tools_for_pin(const util::versions::Pin&) const
+    {
+        return list_tools();
     }
 
     virtual std::vector<tools::Tool> list_tools() const
@@ -236,6 +283,12 @@ class Provider
         return std::nullopt;
     }
 
+    virtual std::vector<resources::Resource>
+    list_resources_for_pin(const util::versions::Pin&) const
+    {
+        return list_resources();
+    }
+
     virtual std::vector<resources::Resource> list_resources() const
     {
         return {};
@@ -247,6 +300,12 @@ class Provider
             if (res.uri == uri)
                 return res;
         return std::nullopt;
+    }
+
+    virtual std::vector<resources::ResourceTemplate>
+    list_resource_templates_for_pin(const util::versions::Pin&) const
+    {
+        return list_resource_templates();
     }
 
     virtual std::vector<resources::ResourceTemplate> list_resource_templates() const
@@ -261,6 +320,11 @@ class Provider
             if (templ.match(uri))
                 return templ;
         return std::nullopt;
+    }
+
+    virtual std::vector<prompts::Prompt> list_prompts_for_pin(const util::versions::Pin&) const
+    {
+        return list_prompts();
     }
 
     virtual std::vector<prompts::Prompt> list_prompts() const

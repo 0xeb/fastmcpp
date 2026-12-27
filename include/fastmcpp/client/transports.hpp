@@ -107,6 +107,10 @@ class StdioTransport : public ITransport, public INotificationTransport
     /// Send a JSON-RPC notification: no `id`, and no reply is awaited.
     void notify(const std::string& route, const fastmcpp::Json& payload) override;
 
+    void set_keep_alive(bool value) override
+    {
+        keep_alive_ = value;
+    }
     bool keep_alive() const noexcept
     {
         return keep_alive_;
@@ -253,6 +257,7 @@ class StreamableHttpTransport : public HttpRpcTransport
                                      bool verify_ssl = true);
 
     ~StreamableHttpTransport() override;
+    std::unique_ptr<ITransport> new_session() const override;
 
     /// Clear session state so subsequent requests behave as a fresh client.
     void reset_session()

@@ -6,7 +6,7 @@
 // response-header policy.
 //
 // Rejections: 421 "Misdirected Request" (untrusted Host), 403 "Forbidden Origin"
-// (untrusted Origin). Default mode is Off (opt-in) so existing deployments are unaffected.
+// (untrusted Origin). Servers use Auto by default.
 
 #include <functional>
 #include <optional>
@@ -28,7 +28,7 @@ namespace fastmcpp::server
 
 enum class HostOriginProtectionMode
 {
-    Off,    ///< No validation (the default)
+    Off,    ///< No validation
     Auto,   ///< Protect loopback-bound servers + explicit allowlists
     Strict, ///< Always validate Host and Origin
 };

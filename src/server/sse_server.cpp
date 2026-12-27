@@ -5,6 +5,8 @@
 #include "fastmcpp/telemetry.hpp"
 #include "fastmcpp/util/json.hpp"
 #include "http_auth_detail.hpp"
+#include "http_listeners.hpp"
+#include "running_calls.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -84,9 +86,10 @@ SseServerWrapper::SseServerWrapper(McpHandler handler, std::string host, int por
                                    std::string sse_path, std::string message_path,
                                    std::string auth_token, std::string cors_origin,
                                    std::unordered_map<std::string, std::string> response_headers)
-    : handler_(std::move(handler)), host_(std::move(host)), requested_port_(port),
-      sse_path_(std::move(sse_path)), message_path_(std::move(message_path)),
-      auth_token_(std::move(auth_token)), response_headers_(std::move(response_headers))
+    : handler_(std::move(handler)), running_calls_(std::make_shared<detail::RunningCalls>()),
+      host_(std::move(host)), requested_port_(port), sse_path_(std::move(sse_path)),
+      message_path_(std::move(message_path)), auth_token_(std::move(auth_token)),
+      response_headers_(std::move(response_headers))
 {
     if (!cors_origin.empty() &&
         response_headers_.find("Access-Control-Allow-Origin") == response_headers_.end())
@@ -279,177 +282,173 @@ void SseServerWrapper::send_event_to_session(const std::string& session_id,
     conn->cv.notify_one();
 }
 
-void SseServerWrapper::run_server()
-{
-    // Just run the server - routes are already set up
-    if (requested_port_ == 0) // Request any available port from the operating system.
-    {
-        const int bound_port = svr_->bind_to_any_port(host_.c_str());
-        if (bound_port != -1) // Returns -1 if some error occured.
-        {
-            bound_port_.store(bound_port);
-            svr_->listen_after_bind();
-        }
-    }
-    else
-    {
-        const bool success = svr_->bind_to_port(host_.c_str(), requested_port_);
-        if (success)
-        {
-            bound_port_.store(requested_port_);
-            svr_->listen_after_bind();
-        }
-    }
-    running_ = false;
-}
-
 bool SseServerWrapper::start()
 {
-    if (running_)
+    return start_impl(nullptr);
+}
+
+bool SseServerWrapper::start_on_sockets(const std::vector<HttpSocket>& sockets)
+{
+    return start_impl(&sockets);
+}
+
+bool SseServerWrapper::start_impl(const std::vector<HttpSocket>* sockets)
+{
+    if (listeners_)
         return false;
 
-    bound_port_.store(0); // Reset the bound port's value.
-    svr_ = std::make_unique<httplib::Server>();
-    host_origin_reject_ =
-        install_host_origin_guard(*svr_, HostOriginGuard(host_origin_guard_options_), host_);
+    auto prepared = auth::prepare_http_auth(auth_, sse_path_);
+    auth_gate_ = prepared.gate;
+    running_calls_->start();
+    auto listeners = std::make_unique<detail::HttpListeners>();
+    if (!listeners->start(
+            sockets, host_, requested_port_,
+            [this, &prepared](httplib::Server& server, const std::string& host)
+            { configure(server, host, prepared); }, running_, bound_port_, bound_host_))
+        return false;
+    listeners_ = std::move(listeners);
+    return true;
+}
+
+void SseServerWrapper::configure(httplib::Server& server, const std::string& host,
+                                 const auth::HttpAuth& prepared)
+{
+    const auto reject =
+        install_host_origin_guard(server, HostOriginGuard(host_origin_guard_options_), host);
 
     // Security: Set payload and timeout limits to prevent DoS
-    svr_->set_payload_max_length(10 * 1024 * 1024); // 10MB max payload
-    svr_->set_read_timeout(30, 0);                  // 30 second read timeout
-    svr_->set_write_timeout(30, 0);                 // 30 second write timeout
+    server.set_payload_max_length(max_request_body_size_);
+    server.set_read_timeout(30, 0);
+    server.set_write_timeout(30, 0);
 
-    auth_gate_.reset();
     if (auth_)
     {
-        auto prepared = auth::prepare_http_auth(auth_, sse_path_);
-        auth_gate_ = prepared.gate;
-        detail::register_auth_routes(
-            *svr_, prepared.routes, [this](const httplib::Request& req, httplib::Response& res)
-            { return host_origin_reject_ && host_origin_reject_(req, res); },
-            [this](httplib::Response& res) { apply_additional_response_headers(res); });
+        detail::register_auth_routes(server, prepared.routes, reject, [this](httplib::Response& res)
+                                     { apply_additional_response_headers(res); });
     }
 
     // Set up SSE endpoint (GET)
-    svr_->Get(sse_path_,
-              [this](const httplib::Request& req, httplib::Response& res)
-              {
-                  // Security: Check authentication if configured
-                  // Requests carrying a body reach here still guarded: the pre-routing
-                  // handler cannot reject them without leaving the body unread. See
-                  // host_origin_guard.hpp.
-                  if (host_origin_reject_ && host_origin_reject_(req, res))
-                      return;
+    server.Get(sse_path_,
+               [this, reject](const httplib::Request& req, httplib::Response& res)
+               {
+                   // Security: Check authentication if configured
+                   // Requests carrying a body reach here still guarded: the pre-routing
+                   // handler cannot reject them without leaving the body unread. See
+                   // host_origin_guard.hpp.
+                   if (reject(req, res))
+                       return;
 
-                  if (!auth_token_.empty())
-                  {
-                      auto auth_it = req.headers.find("Authorization");
-                      if (auth_it == req.headers.end() || !check_auth(auth_it->second))
-                      {
-                          res.status = 401;
-                          res.set_content("{\"error\":\"Unauthorized\"}", "application/json");
-                          return;
-                      }
-                  }
+                   if (!auth_token_.empty())
+                   {
+                       auto auth_it = req.headers.find("Authorization");
+                       if (auth_it == req.headers.end() || !check_auth(auth_it->second))
+                       {
+                           res.status = 401;
+                           res.set_content("{\"error\":\"Unauthorized\"}", "application/json");
+                           return;
+                       }
+                   }
 
-                  auto admitted = detail::authenticate_request(auth_gate_, req, res);
-                  if (!admitted)
-                  {
-                      apply_additional_response_headers(res);
-                      return;
-                  }
-                  std::shared_ptr<const AccessToken> access = *admitted;
-                  std::optional<std::string> owner;
-                  {
-                      AccessTokenScope access_scope(access);
-                      owner = current_principal();
-                  }
+                   auto admitted = detail::authenticate_request(auth_gate_, req, res);
+                   if (!admitted)
+                   {
+                       apply_additional_response_headers(res);
+                       return;
+                   }
+                   std::shared_ptr<const AccessToken> access = *admitted;
+                   std::optional<std::string> owner;
+                   {
+                       AccessTokenScope access_scope(access);
+                       owner = current_principal();
+                   }
 
-                  // Security: Check connection limit before accepting new connection
-                  {
-                      std::lock_guard<std::mutex> lock(conns_mutex_);
-                      if (connections_.size() >= MAX_CONNECTIONS)
-                      {
-                          res.status = 503; // Service Unavailable
-                          res.set_content("{\"error\":\"Maximum connections reached\"}",
-                                          "application/json");
-                          return;
-                      }
-                  }
+                   // Security: Check connection limit before accepting new connection
+                   {
+                       std::lock_guard<std::mutex> lock(conns_mutex_);
+                       if (connections_.size() >= MAX_CONNECTIONS)
+                       {
+                           res.status = 503; // Service Unavailable
+                           res.set_content("{\"error\":\"Maximum connections reached\"}",
+                                           "application/json");
+                           return;
+                       }
+                   }
 
-                  res.status = 200;
-                  // Note: Don't set Transfer-Encoding manually - set_chunked_content_provider
-                  // handles it
-                  res.set_header("Content-Type", "text/event-stream; charset=utf-8");
-                  res.set_header("Cache-Control", "no-cache, no-transform");
-                  res.set_header("Connection", "keep-alive");
+                   res.status = 200;
+                   // Note: Don't set Transfer-Encoding manually - set_chunked_content_provider
+                   // handles it
+                   res.set_header("Content-Type", "text/event-stream; charset=utf-8");
+                   res.set_header("Cache-Control", "no-cache, no-transform");
+                   res.set_header("Connection", "keep-alive");
 
-                  apply_additional_response_headers(res);
+                   apply_additional_response_headers(res);
 
-                  res.set_header("X-Accel-Buffering", "no");
+                   res.set_header("X-Accel-Buffering", "no");
 
-                  res.set_chunked_content_provider(
-                      "text/event-stream",
-                      [this, access, owner](size_t /*offset*/, httplib::DataSink& sink)
-                      {
-                          // Generate cryptographically secure session ID
-                          auto session_id = generate_session_id();
+                   res.set_chunked_content_provider(
+                       "text/event-stream",
+                       [this, access, owner](size_t /*offset*/, httplib::DataSink& sink)
+                       {
+                           // Generate cryptographically secure session ID
+                           auto session_id = generate_session_id();
 
-                          auto conn = std::make_shared<ConnectionState>();
-                          conn->session_id = session_id;
-                          conn->owner = owner;
-                          conn->access = access;
+                           auto conn = std::make_shared<ConnectionState>();
+                           conn->session_id = session_id;
+                           conn->owner = owner;
+                           conn->access = access;
 
-                          // Create ServerSession for bidirectional communication
-                          // The send callback pushes events to this connection's queue
-                          auto weak_conn = std::weak_ptr<ConnectionState>(conn);
-                          conn->server_session = std::make_shared<ServerSession>(
-                              session_id,
-                              [weak_conn, this](const Json& msg)
-                              {
-                                  if (auto c = weak_conn.lock())
-                                  {
-                                      std::lock_guard<std::mutex> ql(c->m);
-                                      if (c->queue.size() < MAX_QUEUE_SIZE)
-                                          c->queue.push_back(msg);
-                                      c->cv.notify_one();
-                                  }
-                              });
+                           // Create ServerSession for bidirectional communication
+                           // The send callback pushes events to this connection's queue
+                           auto weak_conn = std::weak_ptr<ConnectionState>(conn);
+                           conn->server_session = std::make_shared<ServerSession>(
+                               session_id,
+                               [weak_conn, this](const Json& msg)
+                               {
+                                   if (auto c = weak_conn.lock())
+                                   {
+                                       std::lock_guard<std::mutex> ql(c->m);
+                                       if (c->queue.size() < MAX_QUEUE_SIZE)
+                                           c->queue.push_back(msg);
+                                       c->cv.notify_one();
+                                   }
+                               });
 
-                          {
-                              std::lock_guard<std::mutex> lock(conns_mutex_);
-                              connections_[session_id] = conn;
-                          }
+                           {
+                               std::lock_guard<std::mutex> lock(conns_mutex_);
+                               connections_[session_id] = conn;
+                           }
 
-                          handle_sse_connection(sink, conn, session_id);
+                           handle_sse_connection(sink, conn, session_id);
 
-                          // Clean up disconnected session
-                          {
-                              std::lock_guard<std::mutex> lock(conns_mutex_);
-                              connections_.erase(session_id);
-                          }
+                           // Clean up disconnected session
+                           {
+                               std::lock_guard<std::mutex> lock(conns_mutex_);
+                               connections_.erase(session_id);
+                           }
 
-                          return false; // End stream when handle_sse_connection returns
-                      },
-                      [](bool) {});
-              });
+                           running_calls_->close_session(session_id);
+                           return false; // End stream when handle_sse_connection returns
+                       },
+                       [](bool) {});
+               });
 
     // Handle OPTIONS for CORS preflight on SSE endpoint
-    svr_->Options(sse_path_,
-                  [this](const httplib::Request&, httplib::Response& res)
-                  {
-                      res.set_header("Access-Control-Allow-Methods", "GET, OPTIONS");
-                      res.set_header("Access-Control-Allow-Headers",
-                                     "Content-Type, Authorization, Mcp-Session-Id");
-                      apply_additional_response_headers(res);
-                      res.status = 204;
-                  });
+    server.Options(sse_path_,
+                   [this](const httplib::Request&, httplib::Response& res)
+                   {
+                       res.set_header("Access-Control-Allow-Methods", "GET, OPTIONS");
+                       res.set_header("Access-Control-Allow-Headers",
+                                      "Content-Type, Authorization, Mcp-Session-Id");
+                       apply_additional_response_headers(res);
+                       res.status = 204;
+                   });
 
     // Set up SSE endpoint POST handler (v2.13.0+) - Return 405 Method Not Allowed
-    svr_->Post(
+    server.Post(
         sse_path_,
-        [this](const httplib::Request& req, httplib::Response& res)
+        [this, reject](const httplib::Request& req, httplib::Response& res)
         {
-            if (host_origin_reject_ && host_origin_reject_(req, res))
+            if (reject(req, res))
                 return;
 
             // SSE endpoint only supports GET requests
@@ -466,9 +465,9 @@ bool SseServerWrapper::start()
         });
 
     // Set up message endpoint (POST)
-    svr_->Post(
+    server.Post(
         message_path_,
-        [this](const httplib::Request& req, httplib::Response& res)
+        [this, reject](const httplib::Request& req, httplib::Response& res)
         {
             try
             {
@@ -476,7 +475,7 @@ bool SseServerWrapper::start()
                 // Requests carrying a body reach here still guarded: the pre-routing
                 // handler cannot reject them without leaving the body unread. See
                 // host_origin_guard.hpp.
-                if (host_origin_reject_ && host_origin_reject_(req, res))
+                if (reject(req, res))
                     return;
 
                 if (!auth_token_.empty())
@@ -577,7 +576,8 @@ bool SseServerWrapper::start()
                 {
                     try
                     {
-                        (void)handler_(message); // process side effects only
+                        if (!running_calls_->cancel(session_id, message))
+                            (void)handler_(message); // process side effects only
                     }
                     catch (...)
                     {
@@ -588,7 +588,20 @@ bool SseServerWrapper::start()
                 }
 
                 // Normal request - process with handler
-                auto response = handler_(message);
+                detail::RunningCalls::Call active(*running_calls_, session_id, message);
+                if (!get_session(session_id))
+                {
+                    res.status = 404;
+                    return;
+                }
+                auto result = active.run(std::make_shared<RequestNotifier>(),
+                                         [&] { return handler_(message); });
+                if (!result)
+                {
+                    res.status = 202;
+                    return;
+                }
+                auto response = std::move(*result);
 
                 if (auto info = extract_task_notification_info(response))
                 {
@@ -682,58 +695,20 @@ bool SseServerWrapper::start()
         });
 
     // Handle OPTIONS for CORS preflight on message endpoint
-    svr_->Options(message_path_,
-                  [this](const httplib::Request&, httplib::Response& res)
-                  {
-                      res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-                      res.set_header("Access-Control-Allow-Headers",
-                                     "Content-Type, Authorization, Mcp-Session-Id");
-                      apply_additional_response_headers(res);
-                      res.status = 204;
-                  });
-
-    running_ = true;
-
-    thread_ = std::thread([this]() { run_server(); });
-
-    // Wait for server to be ready by probing the SSE endpoint briefly.
-    // This reduces flakiness in constrained environments.
-    // NOTE: When the content receiver returns false to cancel, httplib reports the
-    // Result as an error even though data was received. Track actual data receipt.
-    for (int attempt = 0; attempt < 20; ++attempt)
-    {
-        if (running_)
-        {
-            if (const int bp = port(); bp > 0)
-            {
-                bool received_data = false;
-                httplib::Client probe(host_.c_str(), bp);
-                probe.set_connection_timeout(std::chrono::seconds(2));
-                probe.set_read_timeout(std::chrono::seconds(2));
-                probe.Get(sse_path_.c_str(),
-                          [&](const char*, size_t)
-                          {
-                              // Cancel after first chunk to indicate readiness
-                              received_data = true;
-                              return false;
-                          });
-                if (received_data)
-                    return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        else
-        {
-            stop();
-            return false; // thread_ signalled failure.
-        }
-    }
-
-    return true;
+    server.Options(message_path_,
+                   [this](const httplib::Request&, httplib::Response& res)
+                   {
+                       res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+                       res.set_header("Access-Control-Allow-Headers",
+                                      "Content-Type, Authorization, Mcp-Session-Id");
+                       apply_additional_response_headers(res);
+                       res.status = 204;
+                   });
 }
 
 void SseServerWrapper::stop()
 {
+    running_calls_->stop();
     // Graceful, idempotent shutdown
     running_ = false;
     // Wake any waiting connection queues
@@ -745,10 +720,8 @@ void SseServerWrapper::stop()
             conn->cv.notify_all();
         }
     }
-    if (svr_)
-        svr_->stop();
-    if (thread_.joinable())
-        thread_.join();
+    listeners_.reset();
+    bound_host_.clear();
 
     bound_port_.store(0); // Reset the bound port's value.
 }

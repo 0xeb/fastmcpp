@@ -35,6 +35,8 @@ struct RequestScope
     std::optional<std::string> transport;
     /// Set while a background task runs this code.
     std::optional<std::string> task_id;
+    /// The exposed name and requested version of a pinned tools/call.
+    std::optional<std::pair<std::string, std::string>> tool_pin;
 };
 
 /// Installs @p scope for this thread, restoring the previous one when

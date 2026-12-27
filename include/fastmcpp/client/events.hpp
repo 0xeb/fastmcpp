@@ -327,6 +327,76 @@ inline PollEventsResult poll_events_mcp(Client& client, const std::string& name,
     return result;
 }
 
+struct WebhookOptions
+{
+    std::optional<std::string> cursor;
+    std::optional<long long> max_age_ms;
+    std::optional<long long> ttl_ms;
+};
+
+struct WebhookSubscription
+{
+    std::string id;
+    std::optional<std::string> refresh_before;
+    std::optional<std::string> cursor;
+    bool truncated{false};
+    std::optional<Json> delivery_status;
+};
+
+namespace detail
+{
+inline Json webhook_request(Client& client, const std::string& method, const std::string& name,
+                            const Json& arguments, Json payload)
+{
+    require_extension(client);
+    if (!HeaderMaps::of(client).has(name))
+        list_events(client);
+    auto span = telemetry::client_span(method + " " + name, method, name);
+    payload["name"] = name;
+    if (!arguments.is_null())
+        payload["arguments"] = arguments;
+    if (auto meta = telemetry::inject_trace_context(std::nullopt))
+        payload["_meta"] = *meta;
+    RequestHeaderScope scope(routing_headers(client, name, arguments));
+    auto response = client.call(method, payload);
+    return body_of(response);
+}
+} // namespace detail
+
+/// Create or refresh a lease. Persist the returned cursor to resume delivery.
+inline WebhookSubscription subscribe_webhook(Client& client, const std::string& name,
+                                             const std::string& url, const std::string& secret,
+                                             const Json& arguments = nullptr,
+                                             const WebhookOptions& options = {})
+{
+    if (options.max_age_ms.value_or(0) < 0 || options.ttl_ms.value_or(0) < 0)
+        throw std::invalid_argument("Webhook max_age_ms and ttl_ms must be nonnegative");
+    Json payload = {{"delivery", {{"mode", "webhook"}, {"url", url}, {"secret", secret}}}};
+    if (options.cursor)
+        payload["cursor"] = *options.cursor;
+    if (options.max_age_ms)
+        payload["maxAgeMs"] = *options.max_age_ms;
+    if (options.ttl_ms)
+        payload["ttlMs"] = *options.ttl_ms;
+    const Json body =
+        detail::webhook_request(client, "events/subscribe", name, arguments, std::move(payload));
+    WebhookSubscription result;
+    result.id = body.at("id").get<std::string>();
+    result.refresh_before = detail::opt_string(body, "refreshBefore");
+    result.cursor = detail::opt_string(body, "cursor");
+    result.truncated = body.value("truncated", false);
+    if (body.contains("deliveryStatus") && body["deliveryStatus"].is_object())
+        result.delivery_status = body["deliveryStatus"];
+    return result;
+}
+
+inline void unsubscribe_webhook(Client& client, const std::string& name, const std::string& url,
+                                const Json& arguments = nullptr)
+{
+    detail::webhook_request(client, "events/unsubscribe", name, arguments,
+                            {{"delivery", {{"url", url}}}});
+}
+
 /// How a subscription receives its events.
 enum class Delivery
 {

@@ -1,6 +1,7 @@
 #pragma once
 #include "fastmcpp/server/auth.hpp"
 #include "fastmcpp/server/host_origin_guard.hpp"
+#include "fastmcpp/server/http_socket.hpp"
 #include "fastmcpp/server/session.hpp"
 #include "fastmcpp/types.hpp"
 
@@ -15,9 +16,14 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace fastmcpp::server
 {
+namespace detail
+{
+class RunningCalls;
+}
 
 /**
  * SSE (Server-Sent Events) MCP server wrapper.
@@ -75,10 +81,16 @@ class SseServerWrapper
      * @return true if server started successfully
      */
     /// Enable the Host/Origin request guard (DNS-rebinding protection).
-    /// Call before start(). Default Off.
+    /// Call before starting. The default comes from the HTTP guard settings.
     void set_host_origin_guard(HostOriginGuardOptions options)
     {
         host_origin_guard_options_ = std::move(options);
+    }
+
+    /// Set before starting the server. Applies to all routes, including OAuth.
+    void set_max_request_body_size(std::size_t bytes)
+    {
+        max_request_body_size_ = bytes;
     }
 
     /// Protect the SSE stream and the message endpoint with @p provider:
@@ -95,6 +107,14 @@ class SseServerWrapper
     }
 
     bool start();
+
+    /// Serve one or more already-listening IPv4/IPv6 TCP sockets. Supply
+    /// distinct, blocking handles. Success transfers ownership of all
+    /// handles to this wrapper, which closes them on stop() or destruction.
+    /// On failure the caller retains all handles. host() and port() describe
+    /// the first socket.
+    /// Each listener's Host/Origin guard uses its own bound address.
+    bool start_on_sockets(const std::vector<HttpSocket>& sockets);
 
     /**
      * Stop the server.
@@ -128,7 +148,7 @@ class SseServerWrapper
      */
     const std::string& host() const
     {
-        return host_;
+        return bound_host_.empty() ? host_ : bound_host_;
     }
 
     /**
@@ -200,20 +220,21 @@ class SseServerWrapper
     }
 
   private:
-    void run_server();
     void send_event_to_all_clients(const fastmcpp::Json& event);
     void send_event_to_session(const std::string& session_id, const fastmcpp::Json& event);
     std::string generate_session_id();
+    bool start_impl(const std::vector<HttpSocket>* sockets);
+    void configure(httplib::Server& server, const std::string& host,
+                   const auth::HttpAuth& prepared);
     bool check_auth(const std::string& auth_header) const;
     void apply_additional_response_headers(httplib::Response& res) const;
 
     McpHandler handler_;
+    std::shared_ptr<detail::RunningCalls> running_calls_;
     std::string host_;
+    std::string bound_host_;
+    std::size_t max_request_body_size_{4 * 1024 * 1024};
     HostOriginGuardOptions host_origin_guard_options_{default_host_origin_guard_options()};
-    /// Set by install_host_origin_guard(); rejects a guarded request once
-    /// httplib has read its body. See host_origin_guard.hpp for why the check
-    /// cannot live entirely in the pre-routing handler.
-    HostOriginRejecter host_origin_reject_{};
     int requested_port_;
     std::atomic<int> bound_port_ = 0;
     std::string sse_path_;
@@ -223,8 +244,7 @@ class SseServerWrapper
     std::shared_ptr<auth::RequireAuth> auth_gate_;
     std::unordered_map<std::string, std::string> response_headers_;
 
-    std::unique_ptr<httplib::Server> svr_;
-    std::thread thread_;
+    std::unique_ptr<detail::HttpListeners> listeners_;
     std::atomic<bool> running_{false};
 
     // Security limits

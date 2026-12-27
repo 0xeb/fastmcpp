@@ -219,6 +219,7 @@ struct OAuthProxyOptions
     /// HTTP client for upstream token and revocation calls. Default:
     /// default_http_function() with a 30 s timeout.
     HttpFunction http;
+    std::optional<WorkloadGrant> workload_grant;
 };
 
 class OAuthProxy : public OAuthProvider
@@ -245,6 +246,7 @@ class OAuthProxy : public OAuthProvider
     /// @throws TokenVerificationError when the upstream verifier does.
     std::optional<AccessToken> load_access_token(const std::string& token) override;
     void revoke_token(const std::variant<AccessToken, RefreshToken>& token) override;
+    OAuthToken exchange_workload_grant(const IdentityAssertionParams& params) override;
     OAuthToken exchange_identity_assertion(const OAuthClientInformation& client,
                                            const IdentityAssertionParams& params) override;
 
@@ -377,6 +379,7 @@ class OAuthProxy : public OAuthProvider
     std::shared_ptr<client::auth::FileTreeStore> default_file_store_;
     std::unique_ptr<JWTIssuer> jwt_issuer_;
     std::shared_ptr<CIMDClientManager> cimd_manager_;
+    std::unique_ptr<WorkloadGrantValidator> workload_validator_;
     std::unique_ptr<IdentityAssertionValidator> identity_assertion_validator_;
     std::optional<std::string> resource_url_;
     std::optional<std::string> server_name_;
@@ -385,7 +388,7 @@ class OAuthProxy : public OAuthProvider
     std::function<double()> clock_;
 
     mutable std::mutex mu_;
-    std::map<std::string, double> revoked_id_jag_jtis_;
+    std::map<std::string, double> revoked_self_contained_jtis_;
     std::list<std::string> refresh_lock_order_;
     std::unordered_map<std::string,
                        std::pair<std::shared_ptr<std::mutex>, std::list<std::string>::iterator>>
@@ -481,6 +484,7 @@ struct OIDCProxyOptions
     std::optional<IdentityAssertion> identity_assertion;
     /// HTTP client for discovery, JWKS and upstream calls.
     HttpFunction http;
+    std::optional<WorkloadGrant> workload_grant;
 };
 
 /// An OAuthProxy configured from an OpenID Connect discovery document.

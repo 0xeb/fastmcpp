@@ -4,6 +4,7 @@
 #include "../internal/pyurl.hpp"
 #include "auth_detail.hpp"
 #include "fastmcpp/server/cimd.hpp"
+#include "fastmcpp/server/identity_assertion.hpp"
 #include "fastmcpp/server/redirect_validation.hpp"
 #include "fastmcpp/util/crypto.hpp"
 #include "fastmcpp/util/ui.hpp"
@@ -1595,6 +1596,12 @@ OAuthProvider::OAuthProvider(OAuthProviderOptions options)
         service_documentation_url_ = any_http_url(*options.service_documentation_url);
 }
 
+OAuthToken OAuthProvider::exchange_workload_grant(const IdentityAssertionParams&)
+{
+    throw TokenError("unsupported_grant_type",
+                     "The JWT bearer grant is not supported by this authorization server");
+}
+
 OAuthToken OAuthProvider::exchange_identity_assertion(const OAuthClientInformation&,
                                                       const IdentityAssertionParams&)
 {
@@ -2120,17 +2127,51 @@ CustomRouteResponse AuthorizationHandler::handle(const CustomRouteRequest& req) 
 
 TokenHandler::TokenHandler(OAuthProvider& provider,
                            std::shared_ptr<ClientAuthenticator> authenticator,
-                           bool identity_assertion_enabled)
+                           bool identity_assertion_enabled, bool workload_grant_enabled)
     : provider_(provider), authenticator_(std::move(authenticator)),
-      identity_assertion_enabled_(identity_assertion_enabled)
+      identity_assertion_enabled_(identity_assertion_enabled),
+      workload_grant_enabled_(workload_grant_enabled)
 {
 }
 
-std::optional<CustomRouteResponse> TokenHandler::maybe_handle_id_jag(const CustomRouteRequest& req,
-                                                                     FormData& form) const
+std::optional<CustomRouteResponse>
+TokenHandler::maybe_handle_jwt_bearer(const CustomRouteRequest& req, FormData& form) const
 {
     if (form.get("grant_type") != std::optional<std::string>(JWT_BEARER_GRANT_TYPE))
         return std::nullopt;
+    if (workload_grant_enabled_)
+    {
+        IdentityAssertionParams params;
+        params.assertion = form.get("assertion").value_or("");
+        bool workload = false;
+        try
+        {
+            const auto header = decode_jwt_header(params.assertion);
+            workload = header.contains("typ") && header["typ"] == WAG_TYP;
+        }
+        catch (const std::exception&)
+        {
+            // Only a routing hint. Each validator independently checks the type.
+        }
+        if (workload)
+        {
+            if (const auto scope = form.get("scope"); scope && !scope->empty())
+                params.scopes = split_whitespace(*scope);
+            params.resource = form.get("resource");
+            try
+            {
+                return json_response(200, token_json(provider_.exchange_workload_grant(params)),
+                                     kNoStore);
+            }
+            catch (const TokenError& e)
+            {
+                return token_error(e.error(), e.description(),
+                                   e.error() == "invalid_grant" ? 401 : 400);
+            }
+        }
+        if (!identity_assertion_enabled_)
+            return token_error("invalid_grant", "Invalid workload authorization grant", 401);
+    }
     OAuthClientInformation client;
     try
     {
@@ -2167,8 +2208,8 @@ std::optional<CustomRouteResponse> TokenHandler::maybe_handle_id_jag(const Custo
 CustomRouteResponse TokenHandler::handle(const CustomRouteRequest& req) const
 {
     FormData form = FormData::parse(req);
-    if (identity_assertion_enabled_)
-        if (auto r = maybe_handle_id_jag(req, form))
+    if (identity_assertion_enabled_ || workload_grant_enabled_)
+        if (auto r = maybe_handle_jwt_bearer(req, form))
             return *r;
 
     CustomRouteResponse response = [&]() -> CustomRouteResponse

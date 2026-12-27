@@ -1,6 +1,7 @@
 #pragma once
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/prompts/prompt.hpp"
+#include "fastmcpp/util/component_index.hpp"
 
 #include <string>
 #include <unordered_map>
@@ -12,62 +13,65 @@ namespace fastmcpp::prompts
 
 class PromptManager
 {
+    using Pin = util::versions::Pin;
+
   public:
     void add(const std::string& name, const Prompt& p)
     {
         Prompt stored = p;
         stored.name = name;
-        prompts_[name] = stored;
+        register_prompt(stored);
     }
 
     void register_prompt(const Prompt& p)
     {
-        prompts_[p.name] = p;
+        prompts_.put(p.name, p);
     }
 
-    const Prompt& get(const std::string& name) const
+    const Prompt* exact(const std::string& name, const Pin& version) const
     {
-        auto it = prompts_.find(name);
-        if (it == prompts_.end())
-            throw NotFoundError("Prompt not found: " + name);
-        return it->second;
+        return prompts_.exact(name, version);
     }
-
-    bool has(const std::string& name) const
+    const Prompt* find(const std::string& name, const Pin& pin = {},
+                       const std::function<bool(const Prompt&)>& allowed = {}) const
     {
-        return prompts_.count(name) > 0;
+        return prompts_.find(name, pin, allowed);
     }
-
+    const Prompt& get(const std::string& name, const Pin& pin = {}) const
+    {
+        if (auto prompt = find(name, pin))
+            return *prompt;
+        throw NotFoundError("Prompt not found: " + name);
+    }
+    bool has(const std::string& name, const Pin& pin = {}) const
+    {
+        return find(name, pin) != nullptr;
+    }
+    void remove_prompt(const std::string& name, const Pin& version = {})
+    {
+        prompts_.remove(name, version);
+    }
     std::vector<Prompt> list() const
     {
-        std::vector<Prompt> result;
-        result.reserve(prompts_.size());
-        for (const auto& [name, prompt] : prompts_)
-            result.push_back(prompt);
-        return result;
+        return prompts_.list();
     }
-
     std::vector<std::string> list_names() const
     {
-        std::vector<std::string> names;
-        names.reserve(prompts_.size());
-        for (const auto& entry : prompts_)
-            names.push_back(entry.first);
-        return names;
+        return prompts_.names();
     }
 
-    std::vector<PromptMessage> render(const std::string& name,
-                                      const Json& args = Json::object()) const
+    std::vector<PromptMessage> render(const std::string& name, const Json& args = Json::object(),
+                                      const Pin& pin = {}) const
     {
-        const auto& prompt = get(name);
+        const auto& prompt = get(name, pin);
         if (prompt.generator)
             return prompt.generator(args);
         // Legacy: use template rendering
-        return {{{"user", prompt.template_string()}}};
+        return {PromptMessage{"user", prompt.template_string()}};
     }
 
   private:
-    std::unordered_map<std::string, Prompt> prompts_;
+    util::versions::ComponentIndex<Prompt> prompts_;
 };
 
 } // namespace fastmcpp::prompts

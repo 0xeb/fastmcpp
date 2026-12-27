@@ -1,5 +1,4 @@
 #pragma once
-
 #include "fastmcpp/client/types.hpp"
 #include "fastmcpp/custom_route.hpp"
 #include "fastmcpp/prompts/manager.hpp"
@@ -12,6 +11,7 @@
 #include "fastmcpp/tools/manager.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -38,6 +38,7 @@ namespace server
 class Middleware;
 class MiddlewarePipeline;
 class ServerExtension;
+class TasksExtension;
 class Session;
 class SessionStateStore;
 struct MethodBinding;
@@ -63,6 +64,7 @@ struct ProxyMountedApp
     std::unique_ptr<ProxyApp> proxy; // Owning pointer to proxy wrapper
     std::optional<std::unordered_map<std::string, std::string>>
         tool_names; // Optional tool name overrides
+    FastMCP* source{};
 };
 
 /// MCP Application - bundles server metadata with managers
@@ -104,6 +106,7 @@ class FastMCP
         std::vector<std::string> tags;
         /// Authorization checks; callers they deny see no such tool.
         std::vector<server::AuthCheck> auth;
+        bool enabled{true};
     };
 
     struct PromptOptions
@@ -115,6 +118,7 @@ class FastMCP
         TaskSupport task_support{TaskSupport::Forbidden};
         std::vector<std::string> tags;
         std::vector<server::AuthCheck> auth;
+        bool enabled{true};
     };
 
     struct ResourceOptions
@@ -129,6 +133,7 @@ class FastMCP
         std::optional<AppConfig> app;
         std::vector<std::string> tags;
         std::vector<server::AuthCheck> auth;
+        bool enabled{true};
     };
 
     struct ResourceTemplateOptions
@@ -146,6 +151,7 @@ class FastMCP
         resources::TemplateSecurity security;
         std::vector<std::string> tags;
         std::vector<server::AuthCheck> auth;
+        bool enabled{true};
     };
 
     /// Construct app with metadata
@@ -154,7 +160,8 @@ class FastMCP
                      std::optional<std::vector<Icon>> icons = std::nullopt,
                      std::optional<std::string> instructions = std::nullopt,
                      std::vector<std::shared_ptr<providers::Provider>> providers = {},
-                     int list_page_size = 0, bool dereference_schemas = true);
+                     int list_page_size = 0, bool dereference_schemas = true,
+                     std::optional<std::string> description = std::nullopt);
     /// Backward-compatible constructor overload (legacy parameter order).
     FastMCP(std::string name, std::string version, std::optional<std::string> website_url,
             std::optional<std::vector<Icon>> icons,
@@ -191,6 +198,15 @@ class FastMCP
     {
         return server_.icons();
     }
+    const std::optional<std::string>& description() const
+    {
+        return server_.description();
+    }
+    void set_description(std::optional<std::string> value)
+    {
+        server_.set_description(std::move(value));
+    }
+
     const std::optional<std::string>& instructions() const
     {
         return server_.instructions();
@@ -221,6 +237,11 @@ class FastMCP
     }
 
     // Manager accessors
+    void remove_tool(const std::string& name, std::optional<std::string> version = std::nullopt)
+    {
+        tools_.remove_tool(name, version);
+    }
+
     tools::ToolManager& tools()
     {
         return tools_;
@@ -440,11 +461,11 @@ class FastMCP
       public:
         explicit LifespanGuard(FastMCP& app) : app_(app)
         {
-            app_.start_lifespan();
+            app_.acquire_lifespan(true);
         }
         ~LifespanGuard()
         {
-            app_.stop_lifespan();
+            app_.release_lifespan();
         }
         LifespanGuard(const LifespanGuard&) = delete;
         LifespanGuard& operator=(const LifespanGuard&) = delete;
@@ -473,6 +494,10 @@ class FastMCP
     /// Whether the current caller may read @p uri, per every middleware's
     /// check_resource_access(), without reading it.
     bool may_read_resource(const std::string& uri) const;
+
+    /// Resolve the URI a templated read forwards before checking access.
+    std::string canonical_resource_uri(std::string uri,
+                                       std::optional<std::string> version = std::nullopt) const;
 
     // =========================================================================
     // Extensions (SEP-2133)
@@ -637,37 +662,65 @@ class FastMCP
     std::optional<client::ToolInfo> find_tool_info(const std::string& name) const;
 
     /// List all resources including from mounted apps
-    std::vector<resources::Resource> list_all_resources() const;
+    std::vector<resources::Resource>
+    list_all_resources(std::optional<std::string> version = std::nullopt,
+                       bool all_versions = false) const;
 
     /// List all resource templates including from mounted apps
-    std::vector<resources::ResourceTemplate> list_all_templates() const;
+    std::vector<resources::ResourceTemplate>
+    list_all_templates(std::optional<std::string> version = std::nullopt,
+                       bool all_versions = false) const;
 
     /// List all prompts including from mounted apps
-    std::vector<std::pair<std::string, const prompts::Prompt*>> list_all_prompts() const;
+    std::vector<std::pair<std::string, const prompts::Prompt*>>
+    list_all_prompts(std::optional<std::string> version = std::nullopt) const;
+    std::vector<prompts::Prompt>
+    list_prompt_components(std::optional<std::string> version = std::nullopt,
+                           bool all_versions = false) const;
+
+    void remove_prompt(const std::string& name, std::optional<std::string> version = std::nullopt)
+    {
+        prompts_.remove_prompt(name, version);
+    }
+    void remove_resource(const std::string& uri, std::optional<std::string> version = std::nullopt)
+    {
+        resources_.remove_resource(uri, version);
+    }
+    void remove_template(const std::string& uri, std::optional<std::string> version = std::nullopt)
+    {
+        resources_.remove_template(uri, version);
+    }
 
     // =========================================================================
     // Routing (dispatches to correct app based on prefix)
     // =========================================================================
 
     /// Invoke a tool by name (handles prefixed routing)
-    Json invoke_tool(const std::string& name, const Json& args, bool enforce_timeout = true) const;
+    Json invoke_tool(const std::string& name, const Json& args, bool enforce_timeout = true,
+                     std::optional<std::string> version = std::nullopt) const;
 
     /// The Prefab renderer resource served at @p uri, a renderer URI or a
     /// tool's hashed resource URI, or nullopt when no Prefab tool here has one.
     std::optional<resources::Resource> synthesize_prefab_resource(const std::string& uri) const;
 
     /// Read a resource by URI (handles prefixed routing)
-    resources::ResourceContent read_resource(const std::string& uri,
-                                             const Json& params = Json::object()) const;
+    resources::ResourceContent
+    read_resource(const std::string& uri, const Json& params = Json::object(),
+                  std::optional<std::string> version = std::nullopt) const;
 
     /// Get prompt messages by name (handles prefixed routing)
-    std::vector<prompts::PromptMessage> get_prompt(const std::string& name, const Json& args) const;
+    std::vector<prompts::PromptMessage>
+    get_prompt(const std::string& name, const Json& args,
+               std::optional<std::string> version = std::nullopt) const;
 
     /// Get prompt result by name (handles prefixed routing)
     /// Includes description and optional _meta.
-    prompts::PromptResult get_prompt_result(const std::string& name, const Json& args) const;
+    prompts::PromptResult
+    get_prompt_result(const std::string& name, const Json& args,
+                      std::optional<std::string> version = std::nullopt) const;
 
   private:
+    friend class server::TasksExtension;
     server::Server server_;
     tools::ToolManager tools_;
     resources::ResourceManager resources_;
@@ -710,10 +763,16 @@ class FastMCP
     std::shared_ptr<SessionStoreSlot> session_store_ = std::make_shared<SessionStoreSlot>();
     std::shared_ptr<providers::transforms::Visibility> visibility_ =
         std::make_shared<providers::transforms::Visibility>();
+    bool contains_server(const FastMCP* target, std::set<const FastMCP*>& seen) const;
+    void acquire_lifespan(bool shared);
+    void release_lifespan();
     struct LifespanState
     {
         mutable std::mutex mutex;
         std::optional<Lifespan> lifespan;
+        std::condition_variable ready;
+        std::size_t users{0};
+        bool transitioning{false};
         bool running{false};
         Json result = Json::object();
     };
@@ -724,7 +783,8 @@ class FastMCP
         const std::optional<std::set<providers::transforms::ComponentKind>>& kinds) const;
     bool has_visibility_rules() const;
     bool tool_enabled(const std::string& name) const;
-    bool resource_enabled(const std::string& uri) const;
+    bool resource_enabled(const std::string& uri,
+                          std::optional<std::string> version = std::nullopt) const;
     std::vector<std::pair<std::string, const prompts::Prompt*>>
     list_prompts_ignoring_visibility() const;
 

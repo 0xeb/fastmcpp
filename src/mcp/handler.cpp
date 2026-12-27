@@ -91,6 +91,24 @@ static void attach_fastmcp_meta(fastmcpp::Json& entry, const std::optional<std::
     entry["_meta"]["fastmcp"] = std::move(fastmcp_meta);
 }
 
+static Json prompt_listing_entry(const prompts::Prompt& prompt)
+{
+    Json entry = {{"name", prompt.name}};
+    if (prompt.description)
+        entry["description"] = *prompt.description;
+    for (const auto& arg : prompt.arguments)
+    {
+        Json argument = {{"name", arg.name}, {"required", arg.required}};
+        if (arg.description)
+            argument["description"] = *arg.description;
+        entry["arguments"].push_back(std::move(argument));
+    }
+    attach_fastmcp_meta(entry, prompt.version, prompt.tags);
+    if (!prompt.available_versions.empty())
+        entry["_meta"]["fastmcp"]["versions"] = prompt.available_versions;
+    return entry;
+}
+
 // Tags a remote component carries in `_meta.fastmcp.tags`.
 static std::vector<std::string> meta_tags(const std::optional<fastmcpp::Json>& meta)
 {
@@ -203,9 +221,28 @@ static fastmcpp::Json mcp_error_response(const fastmcpp::Json& id, const fastmcp
         {"jsonrpc", "2.0"}, {"id", id.is_null() ? fastmcpp::Json() : id}, {"error", error}};
 }
 
+static std::optional<std::string> tool_version_pin(const Json& params)
+{
+    if (!params.contains("_meta") || !params["_meta"].contains("fastmcp"))
+        return std::nullopt;
+    const auto& meta = params["_meta"]["fastmcp"];
+    if (!meta.contains("version") || meta["version"].is_null())
+        return std::nullopt;
+    const auto& pin = meta["version"];
+    return pin.is_string() ? pin.get<std::string>() : pin.dump();
+}
+
+static bool version_matches(const Json& params, const std::optional<client::ToolInfo>& tool)
+{
+    const auto pin = tool_version_pin(params);
+    return !pin || (tool && util::versions::compare(tool->version, pin) == 0);
+}
+
 static fastmcpp::Json server_info_json(const FastMCP& app)
 {
     fastmcpp::Json info = {{"name", app.name()}, {"version", app.version()}};
+    if (app.description())
+        info["description"] = *app.description();
     if (app.website_url())
         info["websiteUrl"] = *app.website_url();
     if (app.icons())
@@ -248,8 +285,8 @@ static bool completion_target_exists(const FastMCP& app, const server::Completio
 {
     if (ref.kind == server::CompletionReference::Kind::Prompt)
     {
-        for (const auto& [name, prompt] : app.list_all_prompts())
-            if (name == ref.name)
+        for (const auto& prompt : app.list_prompt_components())
+            if (prompt.name == ref.name)
                 return true;
         return false;
     }
@@ -961,6 +998,7 @@ class TaskRegistry
         entry.created_tp = std::chrono::steady_clock::now();
         entry.last_updated_tp = entry.created_tp;
         entry.owner_session_id = std::move(owner_session_id);
+        entry.principal = server::current_principal();
         entry.cancel_requested = std::make_shared<std::atomic_bool>(false);
 
         std::string task_id = entry.info.task_id;
@@ -980,9 +1018,11 @@ class TaskRegistry
     void enqueue_task(const std::string& task_id, std::function<fastmcpp::Json()> work)
     {
         // The worker serves the task under the submitting request's principal.
-        work = [token = server::current_access_token_handle(), inner = std::move(work)]
+        work = [token = server::current_access_token_handle(), inner = std::move(work),
+                request = server::current_request_scope()]
         {
             server::AccessTokenScope scope(token);
+            server::RequestScopeGuard context(request);
             return inner();
         };
         {
@@ -1006,7 +1046,7 @@ class TaskRegistry
 
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = tasks_.find(task_id);
-        if (it == tasks_.end())
+        if (it == tasks_.end() || it->second.principal != server::current_principal())
             return std::nullopt;
         return it->second.info;
     }
@@ -1019,7 +1059,8 @@ class TaskRegistry
         std::vector<TaskInfo> result;
         result.reserve(tasks_.size());
         for (const auto& kv : tasks_)
-            result.push_back(kv.second.info);
+            if (kv.second.principal == server::current_principal())
+                result.push_back(kv.second.info);
         return result;
     }
 
@@ -1045,7 +1086,7 @@ class TaskRegistry
 
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = tasks_.find(task_id);
-        if (it == tasks_.end())
+        if (it == tasks_.end() || it->second.principal != server::current_principal())
         {
             ResultQuery query;
             query.state = ResultState::NotFound;
@@ -1088,7 +1129,7 @@ class TaskRegistry
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = tasks_.find(task_id);
-            if (it == tasks_.end())
+            if (it == tasks_.end() || it->second.principal != server::current_principal())
                 return false;
 
             auto& entry = it->second;
@@ -1151,6 +1192,7 @@ class TaskRegistry
     struct TaskEntry
     {
         TaskInfo info;
+        std::optional<std::string> principal;
         std::chrono::steady_clock::time_point created_tp{};
         std::chrono::steady_clock::time_point last_updated_tp{};
         std::string owner_session_id;
@@ -1533,11 +1575,14 @@ inline bool app_supports_tasks(const fastmcpp::FastMCP& app)
     for (const auto& [name, tool] : app.list_all_tools())
         if (tool && tool->task_support() != fastmcpp::TaskSupport::Forbidden)
             return true;
-    for (const auto& res : app.list_all_resources())
+    for (const auto& res : app.list_all_resources(std::nullopt, true))
         if (res.task_support != fastmcpp::TaskSupport::Forbidden)
             return true;
-    for (const auto& [name, prompt] : app.list_all_prompts())
-        if (prompt && prompt->task_support != fastmcpp::TaskSupport::Forbidden)
+    for (const auto& templ : app.list_all_templates(std::nullopt, true))
+        if (templ.task_support != fastmcpp::TaskSupport::Forbidden)
+            return true;
+    for (const auto& prompt : app.list_prompt_components(std::nullopt, true))
+        if (prompt.task_support != fastmcpp::TaskSupport::Forbidden)
             return true;
     return false;
 }
@@ -1552,21 +1597,31 @@ inline std::optional<fastmcpp::TaskSupport> find_tool_task_support(const fastmcp
 }
 
 inline std::optional<fastmcpp::TaskSupport> find_prompt_task_support(const fastmcpp::FastMCP& app,
-                                                                     const std::string& name)
+                                                                     const std::string& name,
+                                                                     const util::versions::Pin& pin)
 {
-    for (const auto& [prompt_name, prompt] : app.list_all_prompts())
-        if (prompt_name == name && prompt)
-            return prompt->task_support;
+    for (const auto& prompt : app.list_prompt_components(pin))
+        if (prompt.name == name)
+            return prompt.task_support;
     return std::nullopt;
 }
 
-inline std::optional<fastmcpp::TaskSupport> find_resource_task_support(const fastmcpp::FastMCP& app,
-                                                                       const std::string& uri)
+inline std::optional<fastmcpp::TaskSupport>
+find_resource_task_support(const fastmcpp::FastMCP& app, const std::string& uri,
+                           const util::versions::Pin& pin)
 {
-    for (const auto& res : app.list_all_resources())
+    for (const auto& res : app.list_all_resources(pin))
         if (res.uri == uri)
             return res.task_support;
-    return std::nullopt;
+    std::optional<fastmcpp::TaskSupport> support;
+    util::versions::Pin best;
+    for (const auto& templ : app.list_all_templates(pin))
+        if (templ.match(uri) && (!support || util::versions::newer(templ.version, best)))
+        {
+            support = templ.task_support;
+            best = templ.version;
+        }
+    return support;
 }
 } // namespace
 
@@ -1675,12 +1730,12 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
                     session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
                 try
                 {
-                    const auto& tool = tools.get(name);
+                    const auto& tool = tools.get(name, tool_version_pin(params));
                     bool has_output_schema =
                         !normalize_output_schema_for_mcp(tool.output_schema()).is_null();
                     bool wrap_result = schema_has_wrap_result(tool.output_schema());
 
-                    auto result = tools.invoke(name, args);
+                    auto result = tool.invoke(args);
                     fastmcpp::Json result_payload =
                         build_fastmcp_tool_result(result, has_output_schema, wrap_result);
                     return fastmcpp::Json{
@@ -1777,6 +1832,8 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(
                 // Build serverInfo from Server metadata (v2.13.0+)
                 fastmcpp::Json serverInfo = {{"name", server.name()},
                                              {"version", server.version()}};
+                if (server.description())
+                    serverInfo["description"] = *server.description();
 
                 // Add optional fields if present
                 if (server.website_url())
@@ -2019,6 +2076,8 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
             {
                 fastmcpp::Json serverInfo = {{"name", server.name()},
                                              {"version", server.version()}};
+                if (server.description())
+                    serverInfo["description"] = *server.description();
                 if (server.website_url())
                     serverInfo["websiteUrl"] = *server.website_url();
                 if (server.icons())
@@ -2098,12 +2157,12 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
                         return fastmcpp::Json{
                             {"jsonrpc", "2.0"}, {"id", id}, {"result", routed_payload}};
                     }
-                    const auto& tool = tools.get(name);
+                    const auto& tool = tools.get(name, tool_version_pin(params));
                     bool has_output_schema =
                         !normalize_output_schema_for_mcp(tool.output_schema()).is_null();
                     bool wrap_result = schema_has_wrap_result(tool.output_schema());
 
-                    auto result = tools.invoke(name, args);
+                    auto result = tool.invoke(args);
                     fastmcpp::Json result_payload =
                         build_fastmcp_tool_result(result, has_output_schema, wrap_result);
                     return fastmcpp::Json{
@@ -2232,6 +2291,8 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
             {
                 fastmcpp::Json serverInfo = {{"name", server.name()},
                                              {"version", server.version()}};
+                if (server.description())
+                    serverInfo["description"] = *server.description();
                 if (server.website_url())
                     serverInfo["websiteUrl"] = *server.website_url();
                 if (server.icons())
@@ -2296,12 +2357,12 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
                     session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
                 try
                 {
-                    const auto& tool = tools.get(name);
+                    const auto& tool = tools.get(name, tool_version_pin(params));
                     bool has_output_schema =
                         !normalize_output_schema_for_mcp(tool.output_schema()).is_null();
                     bool wrap_result = schema_has_wrap_result(tool.output_schema());
 
-                    auto result = tools.invoke(name, args);
+                    auto result = tool.invoke(args);
                     fastmcpp::Json result_payload =
                         build_fastmcp_tool_result(result, has_output_schema, wrap_result);
                     return fastmcpp::Json{
@@ -2321,7 +2382,8 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
             if (method == "resources/list")
             {
                 fastmcpp::Json resources_array = fastmcpp::Json::array();
-                for (const auto& res : resources.list())
+                for (const auto& res : util::versions::collapse(
+                         resources.list(), [](const auto& item) { return item.uri; }))
                 {
                     fastmcpp::Json res_json = {{"uri", res.uri}, {"name", res.name}};
                     if (res.description)
@@ -2348,6 +2410,8 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
                     }
                     attach_meta_ui(res_json, res.app);
                     attach_fastmcp_meta(res_json, res.version, res.tags);
+                    if (!res.available_versions.empty())
+                        res_json["_meta"]["fastmcp"]["versions"] = res.available_versions;
                     resources_array.push_back(res_json);
                 }
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
@@ -2359,7 +2423,9 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
             if (method == "resources/templates/list")
             {
                 fastmcpp::Json templates_array = fastmcpp::Json::array();
-                for (const auto& templ : resources.list_templates())
+                for (const auto& templ :
+                     util::versions::collapse(resources.list_templates(),
+                                              [](const auto& item) { return item.uri_template; }))
                 {
                     fastmcpp::Json templ_json = {{"uriTemplate", templ.uri_template},
                                                  {"name", templ.name}};
@@ -2389,6 +2455,8 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
                     templ_json["parameters"] =
                         templ.parameters.is_null() ? fastmcpp::Json::object() : templ.parameters;
                     attach_fastmcp_meta(templ_json, templ.version, templ.tags);
+                    if (!templ.available_versions.empty())
+                        templ_json["_meta"]["fastmcp"]["versions"] = templ.available_versions;
                     templates_array.push_back(templ_json);
                 }
                 return fastmcpp::Json{
@@ -2464,27 +2532,9 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
             if (method == "prompts/list")
             {
                 fastmcpp::Json prompts_array = fastmcpp::Json::array();
-                for (const auto& prompt : prompts.list())
-                {
-                    fastmcpp::Json prompt_json = {{"name", prompt.name}};
-                    if (prompt.description)
-                        prompt_json["description"] = *prompt.description;
-                    if (!prompt.arguments.empty())
-                    {
-                        fastmcpp::Json args_array = fastmcpp::Json::array();
-                        for (const auto& arg : prompt.arguments)
-                        {
-                            fastmcpp::Json arg_json = {{"name", arg.name},
-                                                       {"required", arg.required}};
-                            if (arg.description)
-                                arg_json["description"] = *arg.description;
-                            args_array.push_back(arg_json);
-                        }
-                        prompt_json["arguments"] = args_array;
-                    }
-                    attach_fastmcp_meta(prompt_json, prompt.version, prompt.tags);
-                    prompts_array.push_back(prompt_json);
-                }
+                for (const auto& prompt : util::versions::collapse(
+                         prompts.list(), [](const auto& item) { return item.name; }))
+                    prompts_array.push_back(prompt_listing_entry(prompt));
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
                                       {"id", id},
                                       {"result", fastmcpp::Json{{"prompts", prompts_array}}}};
@@ -2502,14 +2552,14 @@ make_mcp_handler(const std::string& server_name, const std::string& version,
                 try
                 {
                     fastmcpp::Json args = params.value("arguments", fastmcpp::Json::object());
-                    auto messages = prompts.render(name, args);
+                    auto messages =
+                        prompts.render(name, args, util::versions::component_pin(params));
 
                     fastmcpp::Json messages_array = fastmcpp::Json::array();
                     for (const auto& msg : messages)
                     {
                         messages_array.push_back(
-                            {{"role", msg.role},
-                             {"content", fastmcpp::Json{{"type", "text"}, {"text", msg.content}}}});
+                            {{"role", msg.role}, {"content", msg.wire_content()}});
                     }
 
                     return fastmcpp::Json{{"jsonrpc", "2.0"},
@@ -2632,6 +2682,10 @@ with_request_scope(const FastMCP& app, SessionAccessor session_accessor,
         {
             if (params.contains("_meta") && params["_meta"].is_object())
                 scope->meta = params["_meta"];
+            if (message["method"] == "tools/call" && params.contains("name") &&
+                params["name"].is_string())
+                if (auto pin = tool_version_pin(params))
+                    scope->tool_pin.emplace(params["name"].get<std::string>(), *pin);
             scope->modern = era_of_request(params) == protocol::Era::Modern;
             const std::string version = wire_version_of_request(params);
             if (!version.empty())
@@ -2712,6 +2766,12 @@ with_middleware(const FastMCP& app, std::function<fastmcpp::Json(const fastmcpp:
         {
             try
             {
+                if (ctx.resource_uri)
+                {
+                    ctx.resource_uri = app.canonical_resource_uri(
+                        *ctx.resource_uri, util::versions::component_pin(params));
+                    ctx.message["params"]["uri"] = *ctx.resource_uri;
+                }
                 return app.middleware_pipeline()->execute(
                     ctx, [&core](const server::MiddlewareContext& c) { return core(c.message); });
             }
@@ -2801,6 +2861,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                 }
 
                 fastmcpp::Json serverInfo = {{"name", app.name()}, {"version", app.version()}};
+                if (app.description())
+                    serverInfo["description"] = *app.description();
                 if (app.website_url())
                     serverInfo["websiteUrl"] = *app.website_url();
                 if (app.icons())
@@ -2821,7 +2883,7 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     capabilities["tasks"] = tasks_capabilities();
                 if (!app.list_all_resources().empty() || !app.list_all_templates().empty())
                     capabilities["resources"] = fastmcpp::Json::object();
-                if (!app.list_all_prompts().empty())
+                if (!app.list_prompt_components().empty())
                     capabilities["prompts"] = fastmcpp::Json::object();
                 advertise_ui_extension(capabilities);
                 advertise_extensions(capabilities, app, params);
@@ -2891,6 +2953,9 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     bool has_output_schema = false;
                     bool wrap_result = false;
                     const auto found_tool = app.find_tool_info(name);
+                    if (!version_matches(params, found_tool))
+                        return jsonrpc_tool_error(id,
+                                                  NotFoundError("Tool version not found: " + name));
                     if (const auto* tool_info = found_tool ? &*found_tool : nullptr)
                     {
                         has_output_schema =
@@ -3193,6 +3258,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     }
                     attach_meta_ui(res_json, res.app);
                     attach_fastmcp_meta(res_json, res.version, res.tags);
+                    if (!res.available_versions.empty())
+                        res_json["_meta"]["fastmcp"]["versions"] = res.available_versions;
                     resources_array.push_back(res_json);
                 }
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
@@ -3234,6 +3301,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     templ_json["parameters"] =
                         templ.parameters.is_null() ? fastmcpp::Json::object() : templ.parameters;
                     attach_fastmcp_meta(templ_json, templ.version, templ.tags);
+                    if (!templ.available_versions.empty())
+                        templ_json["_meta"]["fastmcp"]["versions"] = templ.available_versions;
                     templates_array.push_back(templ_json);
                 }
                 return fastmcpp::Json{
@@ -3259,7 +3328,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     int ttl_ms = 60000;
                     bool as_task = extract_task_ttl(params, ttl_ms);
 
-                    auto support = find_resource_task_support(app, uri);
+                    auto support =
+                        find_resource_task_support(app, uri, util::versions::component_pin(params));
                     if (support)
                     {
                         if (as_task && *support == fastmcpp::TaskSupport::Forbidden)
@@ -3404,31 +3474,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
             if (method == "prompts/list")
             {
                 fastmcpp::Json prompts_array = fastmcpp::Json::array();
-                for (const auto& [name, prompt] : app.list_all_prompts())
-                {
-                    fastmcpp::Json prompt_json = {{"name", name}};
-                    if (prompt)
-                    {
-                        if (prompt->description)
-                            prompt_json["description"] = *prompt->description;
-                        if (!prompt->arguments.empty())
-                        {
-                            fastmcpp::Json args_array = fastmcpp::Json::array();
-                            for (const auto& arg : prompt->arguments)
-                            {
-                                fastmcpp::Json arg_json = {{"name", arg.name},
-                                                           {"required", arg.required}};
-                                if (arg.description)
-                                    arg_json["description"] = *arg.description;
-                                args_array.push_back(arg_json);
-                            }
-                            prompt_json["arguments"] = args_array;
-                        }
-                    }
-                    attach_fastmcp_meta(prompt_json, prompt ? prompt->version : std::nullopt,
-                                        prompt ? prompt->tags : std::vector<std::string>{});
-                    prompts_array.push_back(prompt_json);
-                }
+                for (const auto& prompt : app.list_prompt_components())
+                    prompts_array.push_back(prompt_listing_entry(prompt));
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
                                       {"id", id},
                                       {"result", apply_pagination(prompts_array, "prompts", params,
@@ -3449,7 +3496,8 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     int ttl_ms = 60000;
                     bool as_task = extract_task_ttl(params, ttl_ms);
 
-                    auto support = find_prompt_task_support(app, name);
+                    auto support =
+                        find_prompt_task_support(app, name, util::versions::component_pin(params));
                     if (support)
                     {
                         if (as_task && *support == fastmcpp::TaskSupport::Forbidden)
@@ -3470,16 +3518,16 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                             params.value("arguments", fastmcpp::Json::object());
                         tasks->enqueue_task(
                             task_id,
-                            [&app, name, args_for_task]() -> fastmcpp::Json
+                            [&app, name, args_for_task,
+                             pin = util::versions::component_pin(params)]() -> fastmcpp::Json
                             {
-                                auto prompt_result = app.get_prompt_result(name, args_for_task);
+                                auto prompt_result =
+                                    app.get_prompt_result(name, args_for_task, pin);
                                 fastmcpp::Json messages_array = fastmcpp::Json::array();
                                 for (const auto& msg : prompt_result.messages)
                                 {
                                     messages_array.push_back(
-                                        {{"role", msg.role},
-                                         {"content", fastmcpp::Json{{"type", "text"},
-                                                                    {"text", msg.content}}}});
+                                        {{"role", msg.role}, {"content", msg.wire_content()}});
                                 }
 
                                 fastmcpp::Json result_payload = {{"messages", messages_array}};
@@ -3511,14 +3559,14 @@ make_mcp_handler(const FastMCP& app, SessionAccessor session_accessor)
                     }
 
                     fastmcpp::Json args = params.value("arguments", fastmcpp::Json::object());
-                    auto prompt_result = app.get_prompt_result(name, args);
+                    auto prompt_result =
+                        app.get_prompt_result(name, args, util::versions::component_pin(params));
 
                     fastmcpp::Json messages_array = fastmcpp::Json::array();
                     for (const auto& msg : prompt_result.messages)
                     {
                         messages_array.push_back(
-                            {{"role", msg.role},
-                             {"content", fastmcpp::Json{{"type", "text"}, {"text", msg.content}}}});
+                            {{"role", msg.role}, {"content", msg.wire_content()}});
                     }
 
                     fastmcpp::Json result_payload = {{"messages", messages_array}};
@@ -3624,6 +3672,11 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
 
                 if (method == "ping")
                 {
+                    auto upstream = app.get_client();
+                    if (!upstream.server_info())
+                        upstream.connect();
+                    upstream.call(upstream.is_modern() ? "server/discover" : "ping",
+                                  fastmcpp::Json::object());
                     return fastmcpp::Json{
                         {"jsonrpc", "2.0"}, {"id", id}, {"result", fastmcpp::Json::object()}};
                 }
@@ -3676,7 +3729,8 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                         session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
                     try
                     {
-                        auto result = app.invoke_tool(name, arguments);
+                        auto result =
+                            app.invoke_tool(name, arguments, true, tool_version_pin(params));
 
                         // Convert result to JSON-RPC response
                         fastmcpp::Json content_array = fastmcpp::Json::array();
@@ -3801,7 +3855,7 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                             templ_json["parameters"] = *templ.parameters;
                         else
                             templ_json["parameters"] = fastmcpp::Json::object();
-                        // Proxied templates keep the backend's _meta.fastmcp as received.
+                        attach_fastmcp_meta(templ_json, templ.version, meta_tags(templ._meta));
                         templates_array.push_back(templ_json);
                     }
                     return fastmcpp::Json{
@@ -3821,7 +3875,7 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                         session_id.empty() ? std::nullopt : std::optional<std::string>(session_id));
                     try
                     {
-                        auto result = app.read_resource(uri);
+                        auto result = app.read_resource(uri, util::versions::component_pin(params));
 
                         fastmcpp::Json contents_array = fastmcpp::Json::array();
                         for (const auto& content : result.contents)
@@ -3898,6 +3952,8 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                             }
                             prompt_json["arguments"] = args_array;
                         }
+                        if (prompt._meta)
+                            prompt_json["_meta"] = *prompt._meta;
                         attach_fastmcp_meta(prompt_json, prompt.version, meta_tags(prompt._meta));
                         prompts_array.push_back(prompt_json);
                     }
@@ -3918,7 +3974,8 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                     try
                     {
                         fastmcpp::Json args = params.value("arguments", fastmcpp::Json::object());
-                        auto result = app.get_prompt(name, args);
+                        auto result =
+                            app.get_prompt(name, args, util::versions::component_pin(params));
 
                         fastmcpp::Json messages_array = fastmcpp::Json::array();
                         for (const auto& msg : result.messages)
@@ -3927,10 +3984,11 @@ std::function<fastmcpp::Json(const fastmcpp::Json&)> make_mcp_handler(const Prox
                             for (const auto& content : msg.content)
                             {
                                 if (auto* text = std::get_if<client::TextContent>(&content))
-                                {
                                     content_array.push_back(
                                         {{"type", "text"}, {"text", text->text}});
-                                }
+                                else if (auto* link =
+                                             std::get_if<client::ResourceLinkContent>(&content))
+                                    content_array.push_back(link->link);
                                 else if (auto* img = std::get_if<client::ImageContent>(&content))
                                 {
                                     content_array.push_back({{"type", "image"},
@@ -4081,6 +4139,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                 }
 
                 fastmcpp::Json serverInfo = {{"name", app.name()}, {"version", app.version()}};
+                if (app.description())
+                    serverInfo["description"] = *app.description();
                 if (app.website_url())
                     serverInfo["websiteUrl"] = *app.website_url();
                 if (app.icons())
@@ -4104,7 +4164,7 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                     capabilities["tasks"] = tasks_capabilities();
                 if (!app.list_all_resources().empty() || !app.list_all_templates().empty())
                     capabilities["resources"] = fastmcpp::Json::object();
-                if (!app.list_all_prompts().empty())
+                if (!app.list_prompt_components().empty())
                     capabilities["prompts"] = fastmcpp::Json::object();
                 advertise_ui_extension(capabilities);
                 advertise_extensions(capabilities, app, params);
@@ -4160,6 +4220,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                 bool has_output_schema = false;
                 bool wrap_result = false;
                 const auto found_tool = app.find_tool_info(name);
+                if (!version_matches(params, found_tool))
+                    return jsonrpc_tool_error(id, NotFoundError("Tool version not found: " + name));
                 if (const auto* tool_info = found_tool ? &*found_tool : nullptr)
                 {
                     has_output_schema =
@@ -4276,6 +4338,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                     }
                     attach_meta_ui(res_json, res.app);
                     attach_fastmcp_meta(res_json, res.version, res.tags);
+                    if (!res.available_versions.empty())
+                        res_json["_meta"]["fastmcp"]["versions"] = res.available_versions;
                     resources_array.push_back(res_json);
                 }
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
@@ -4317,6 +4381,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                     templ_json["parameters"] =
                         templ.parameters.is_null() ? fastmcpp::Json::object() : templ.parameters;
                     attach_fastmcp_meta(templ_json, templ.version, templ.tags);
+                    if (!templ.available_versions.empty())
+                        templ_json["_meta"]["fastmcp"]["versions"] = templ.available_versions;
                     templates_array.push_back(templ_json);
                 }
                 return fastmcpp::Json{
@@ -4402,28 +4468,8 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
             if (method == "prompts/list")
             {
                 fastmcpp::Json prompts_array = fastmcpp::Json::array();
-                for (const auto& [name, prompt] : app.list_all_prompts())
-                {
-                    fastmcpp::Json prompt_json = {{"name", name}};
-                    if (prompt->description)
-                        prompt_json["description"] = *prompt->description;
-                    if (!prompt->arguments.empty())
-                    {
-                        fastmcpp::Json args_array = fastmcpp::Json::array();
-                        for (const auto& arg : prompt->arguments)
-                        {
-                            fastmcpp::Json arg_json = {{"name", arg.name},
-                                                       {"required", arg.required}};
-                            if (arg.description)
-                                arg_json["description"] = *arg.description;
-                            args_array.push_back(arg_json);
-                        }
-                        prompt_json["arguments"] = args_array;
-                    }
-                    attach_fastmcp_meta(prompt_json, prompt ? prompt->version : std::nullopt,
-                                        prompt ? prompt->tags : std::vector<std::string>{});
-                    prompts_array.push_back(prompt_json);
-                }
+                for (const auto& prompt : app.list_prompt_components())
+                    prompts_array.push_back(prompt_listing_entry(prompt));
                 return fastmcpp::Json{{"jsonrpc", "2.0"},
                                       {"id", id},
                                       {"result", apply_pagination(prompts_array, "prompts", params,
@@ -4442,14 +4488,14 @@ make_mcp_handler_with_sampling(const FastMCP& app, SessionAccessor session_acces
                 try
                 {
                     fastmcpp::Json args = params.value("arguments", fastmcpp::Json::object());
-                    auto prompt_result = app.get_prompt_result(prompt_name, args);
+                    auto prompt_result = app.get_prompt_result(
+                        prompt_name, args, util::versions::component_pin(params));
 
                     fastmcpp::Json messages_array = fastmcpp::Json::array();
                     for (const auto& msg : prompt_result.messages)
                     {
                         messages_array.push_back(
-                            {{"role", msg.role},
-                             {"content", fastmcpp::Json{{"type", "text"}, {"text", msg.content}}}});
+                            {{"role", msg.role}, {"content", msg.wire_content()}});
                     }
 
                     return fastmcpp::Json{

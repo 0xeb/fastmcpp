@@ -18,9 +18,9 @@ struct Settings
     std::optional<std::string> transport;
 
     /// Host/Origin request guard (DNS-rebinding protection): "off" | "auto" | "strict".
-    /// Default "off" (opt-in).
+    /// Default "auto" protects loopback servers.
     /// Env: FASTMCPP_HTTP_HOST_ORIGIN_PROTECTION = true|false|auto
-    std::string http_host_origin_protection{"off"};
+    std::string http_host_origin_protection{"auto"};
     /// Extra trusted hostnames / origins when the guard is enabled. nullopt = not
     /// configured (matters for auto-mode semantics).
     /// Env: FASTMCPP_HTTP_ALLOWED_HOSTS / FASTMCPP_HTTP_ALLOWED_ORIGINS (comma-separated).

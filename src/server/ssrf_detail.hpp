@@ -2,6 +2,8 @@
 // Test seams for server/ssrf: replace DNS resolution and the network fetch so
 // every branch can be exercised without real HTTPS endpoints.
 
+#include "fastmcpp/server/ssrf.hpp"
+
 #include <functional>
 #include <map>
 #include <optional>
@@ -28,6 +30,7 @@ struct Attempt
     std::map<std::string, std::string> headers;
     /// Timeout for connecting and for each read, in seconds.
     double timeout = 10.0;
+    std::optional<std::string> post_body;
 };
 
 /// Receives the response as it streams in. Either callback may throw to
@@ -57,6 +60,10 @@ class ConnectFailure : public std::runtime_error
 
 using Resolver = std::function<std::vector<std::string>(const std::string& host, int port)>;
 using Fetcher = std::function<void(const Attempt&, const Sink&)>;
+
+/// Use the same pinning, certificate checks and redirect policy for webhook deliveries.
+SSRFFetchResponse checked_request(const std::string& url, FetchOptions options,
+                                  std::optional<std::string> post_body);
 
 /// Replace DNS resolution; an empty function restores getaddrinfo.
 void set_resolver(Resolver resolver);

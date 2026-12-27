@@ -1,5 +1,8 @@
 #include "fastmcpp/server/auth_context.hpp"
 
+#include "auth_detail.hpp"
+#include "fastmcpp/client/auth.hpp"
+
 #include <algorithm>
 #include <chrono>
 
@@ -88,9 +91,15 @@ std::optional<std::string> current_principal()
         const Json& iss = token->claims["iss"];
         issuer = iss.is_string() ? iss.get<std::string>() : iss.dump();
     }
-    Json triple = Json::array(
-        {token->client_id, issuer, token->subject ? Json(*token->subject) : Json(nullptr)});
-    return triple.dump();
+    auto subject = token->subject;
+    if ((!subject || subject->empty()) && token->claims.contains("sub") &&
+        auth::detail::truthy(token->claims["sub"]))
+        subject = auth::detail::py_str(token->claims["sub"]);
+    Json components =
+        Json::array({token->client_id, issuer, subject ? Json(*subject) : Json(nullptr)});
+    if (!subject || subject->empty())
+        components.push_back(client::auth::detail::sha256_hex(token->token));
+    return components.dump(-1, ' ', true);
 }
 
 } // namespace fastmcpp::server

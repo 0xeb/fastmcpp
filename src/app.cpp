@@ -8,6 +8,7 @@
 #include "fastmcpp/providers/openapi_provider.hpp"
 #include "fastmcpp/providers/provider.hpp"
 #include "fastmcpp/resources/template.hpp"
+#include "fastmcpp/server/events.hpp"
 #include "fastmcpp/server/extension.hpp"
 #include "fastmcpp/server/middleware_pipeline.hpp"
 #include "fastmcpp/server/request_notifications.hpp"
@@ -50,12 +51,13 @@ FastMCP& FastMCP::set_auth(std::shared_ptr<server::auth::AuthProvider> provider)
 FastMCP::FastMCP(std::string name, std::string version, std::optional<std::string> website_url,
                  std::optional<std::vector<Icon>> icons, std::optional<std::string> instructions,
                  std::vector<std::shared_ptr<providers::Provider>> providers, int list_page_size,
-                 bool dereference_schemas)
+                 bool dereference_schemas, std::optional<std::string> description)
     : server_(std::move(name), std::move(version), std::move(website_url), std::move(icons),
               std::move(instructions)),
       providers_(std::move(providers)), list_page_size_(list_page_size),
       dereference_schemas_(dereference_schemas)
 {
+    server_.set_description(std::move(description));
     if (list_page_size < 0)
         throw ValidationError("list_page_size must be >= 0");
     for (const auto& provider : providers_)
@@ -234,6 +236,13 @@ void validate_resource_app_config(const std::optional<fastmcpp::AppConfig>& app)
 }
 } // namespace
 
+static void disable_registered(FastMCP& app, const ComponentRef& component)
+{
+    providers::transforms::ComponentFilter filter;
+    filter.keys = std::set<std::string>{component.key()};
+    app.disable(filter);
+}
+
 FastMCP& FastMCP::tool(std::string name, const Json& input_schema_or_simple, tools::Tool::Fn fn,
                        ToolOptions options)
 {
@@ -261,6 +270,8 @@ FastMCP& FastMCP::tool(std::string name, const Json& input_schema_or_simple, too
     t.set_auth(std::move(options.auth));
 
     tools_.register_tool(t);
+    if (!options.enabled)
+        disable_registered(*this, ComponentRef::of(t));
     return *this;
 }
 
@@ -284,6 +295,8 @@ FastMCP& FastMCP::prompt(std::string name,
     p.tags = std::move(options.tags);
     p.auth = std::move(options.auth);
     prompts_.register_prompt(p);
+    if (!options.enabled)
+        disable_registered(*this, ComponentRef::of(p));
     return *this;
 }
 
@@ -300,6 +313,8 @@ FastMCP& FastMCP::prompt_template(std::string name, std::string template_string,
     p.tags = std::move(options.tags);
     p.auth = std::move(options.auth);
     prompts_.register_prompt(p);
+    if (!options.enabled)
+        disable_registered(*this, ComponentRef::of(p));
     return *this;
 }
 
@@ -323,6 +338,8 @@ FastMCP& FastMCP::resource(std::string uri, std::string name,
     r.tags = std::move(options.tags);
     r.auth = std::move(options.auth);
     resources_.register_resource(r);
+    if (!options.enabled)
+        disable_registered(*this, ComponentRef::of(r));
     return *this;
 }
 
@@ -353,7 +370,9 @@ FastMCP::resource_template(std::string uri_template, std::string name,
     else
         templ.parameters = schema_from_schema_or_simple(parameters_schema_or_simple);
 
-    resources_.register_template(std::move(templ));
+    resources_.register_template(templ);
+    if (!options.enabled)
+        disable_registered(*this, ComponentRef::of(templ));
     return *this;
 }
 
@@ -394,6 +413,21 @@ void FastMCP::add_session_tools()
 {
     add_provider(std::make_shared<server::SessionProvider>([slot = session_store_]
                                                            { return slot_store(*slot); }));
+}
+
+bool FastMCP::contains_server(const FastMCP* target, std::set<const FastMCP*>& seen) const
+{
+    if (this == target)
+        return true;
+    if (!seen.insert(this).second)
+        return false;
+    for (const auto& child : mounted_)
+        if (child.app->contains_server(target, seen))
+            return true;
+    for (const auto& child : proxy_mounted_)
+        if (child.source && child.source->contains_server(target, seen))
+            return true;
+    return false;
 }
 
 void FastMCP::mount(FastMCP& app, const std::string& prefix, bool as_proxy)
@@ -479,9 +513,9 @@ Json invoke_child_tool(const FastMCP& child, const std::string& name, const Json
 // A proxied tool's result as a local tool returns it: its text parsed as JSON
 // when it is JSON. An error result becomes an Error with its text.
 Json invoke_proxy_tool(const ProxyApp& proxy, const std::string& name, const Json& args,
-                       bool enforce_timeout)
+                       bool enforce_timeout, std::optional<std::string> version = std::nullopt)
 {
-    auto result = proxy.invoke_tool(name, args, enforce_timeout);
+    auto result = proxy.invoke_tool(name, args, enforce_timeout, std::move(version));
     if (!result.isError && !result.content.empty())
     {
         if (auto* text = std::get_if<client::TextContent>(&result.content[0]))
@@ -508,30 +542,33 @@ Json invoke_proxy_tool(const ProxyApp& proxy, const std::string& name, const Jso
 }
 
 resources::ResourceContent read_child_resource(const FastMCP& child, const std::string& uri,
-                                               const Json& params)
+                                               const Json& params, const util::versions::Pin& pin)
 {
     if (!child.has_middleware())
-        return child.read_resource(uri, params);
+        return child.read_resource(uri, params, pin);
     Json call = params.is_object() ? params : Json::object();
-    call["uri"] = uri;
-    Json result =
-        run_child_pipeline(child, "resources/read", call,
-                           [&child, &params](const Json& p)
-                           {
-                               auto content = child.read_resource(p.value("uri", ""), params);
-                               Json item = {{"uri", content.uri}};
-                               if (content.mime_type)
-                                   item["mimeType"] = *content.mime_type;
-                               if (auto* text = std::get_if<std::string>(&content.data))
-                                   item["text"] = *text;
-                               else
-                               {
-                                   const auto& bytes = std::get<std::vector<uint8_t>>(content.data);
-                                   item["blob"] = util::pagination::base64_encode(
-                                       std::string(bytes.begin(), bytes.end()));
-                               }
-                               return Json{{"contents", Json::array({item})}};
-                           });
+    call["uri"] = child.canonical_resource_uri(uri, pin);
+    if (pin)
+        call["_meta"]["fastmcp"]["version"] = *pin;
+    Json result = run_child_pipeline(
+        child, "resources/read", call,
+        [&child, &params](const Json& p)
+        {
+            auto content =
+                child.read_resource(p.value("uri", ""), params, util::versions::component_pin(p));
+            Json item = {{"uri", content.uri}};
+            if (content.mime_type)
+                item["mimeType"] = *content.mime_type;
+            if (auto* text = std::get_if<std::string>(&content.data))
+                item["text"] = *text;
+            else
+            {
+                const auto& bytes = std::get<std::vector<uint8_t>>(content.data);
+                item["blob"] =
+                    util::pagination::base64_encode(std::string(bytes.begin(), bytes.end()));
+            }
+            return Json{{"contents", Json::array({item})}};
+        });
     resources::ResourceContent out{uri, std::nullopt, std::string()};
     if (result.contains("contents") && result["contents"].is_array() && !result["contents"].empty())
     {
@@ -552,20 +589,23 @@ resources::ResourceContent read_child_resource(const FastMCP& child, const std::
 }
 
 prompts::PromptResult get_child_prompt(const FastMCP& child, const std::string& name,
-                                       const Json& args)
+                                       const Json& args, const util::versions::Pin& pin)
 {
     if (!child.has_middleware())
-        return child.get_prompt_result(name, args);
+        return child.get_prompt_result(name, args, pin);
+    Json call = {{"name", name}, {"arguments", args}};
+    if (pin)
+        call["_meta"]["fastmcp"]["version"] = *pin;
     Json result = run_child_pipeline(
-        child, "prompts/get", Json{{"name", name}, {"arguments", args}},
+        child, "prompts/get", call,
         [&child](const Json& p)
         {
             auto pr =
-                child.get_prompt_result(p.value("name", ""), p.value("arguments", Json::object()));
+                child.get_prompt_result(p.value("name", ""), p.value("arguments", Json::object()),
+                                        util::versions::component_pin(p));
             Json messages = Json::array();
             for (const auto& m : pr.messages)
-                messages.push_back(
-                    {{"role", m.role}, {"content", {{"type", "text"}, {"text", m.content}}}});
+                messages.push_back({{"role", m.role}, {"content", m.wire_content()}});
             Json out = {{"messages", messages}};
             if (pr.description)
                 out["description"] = *pr.description;
@@ -583,7 +623,12 @@ prompts::PromptResult get_child_prompt(const FastMCP& child, const std::string& 
         prompts::PromptMessage msg;
         msg.role = m.value("role", "user");
         if (m.contains("content") && m["content"].is_object())
-            msg.content = m["content"].value("text", "");
+        {
+            if (m["content"].value("type", "") == "resource_link")
+                msg.resource_link = m["content"];
+            else
+                msg.content = m["content"].value("text", "");
+        }
         out.messages.push_back(std::move(msg));
     }
     return out;
@@ -623,6 +668,61 @@ std::optional<std::string> resolve_mounted_tool_name(const std::string& name,
         return std::nullopt;
     return local;
 }
+
+// Resolve a request pin only along the mount path of the named tool. Other
+// tools consulted by middleware or a nested call keep their default version.
+bool names_tool(const FastMCP& root, const std::string& exposed, const FastMCP& owner,
+                const std::string& local)
+{
+    if (&root == &owner)
+        return exposed == local;
+    for (const auto& mount : root.mounted())
+        if (auto child = resolve_mounted_tool_name(exposed, mount.prefix, mount.tool_names))
+            if (names_tool(*mount.app, *child, owner, local))
+                return true;
+    return false;
+}
+
+std::optional<std::string> requested_version(const FastMCP& app, const std::string& name)
+{
+    auto scope = server::current_request_scope();
+    if (scope && scope->server && scope->tool_pin &&
+        names_tool(*scope->server, scope->tool_pin->first, app, name))
+        return scope->tool_pin->second;
+    return std::nullopt;
+}
+
+bool matches_pin(const FastMCP& app, const tools::Tool& tool, const std::string& name)
+{
+    const auto pin = requested_version(app, name);
+    return !pin || util::versions::compare(tool.version(), pin) == 0;
+}
+
+std::optional<std::string> current_pin()
+{
+    const auto scope = server::current_request_scope();
+    if (scope && scope->tool_pin)
+        return scope->tool_pin->second;
+    return std::nullopt;
+}
+
+void advertise_versions(client::ToolInfo& info, std::vector<std::string> versions)
+{
+    if (versions.empty())
+        return;
+    if (!info._meta || !info._meta->is_object())
+        info._meta = Json::object();
+    auto& meta = (*info._meta)["fastmcp"];
+    if (!meta.is_object())
+        meta = Json::object();
+    if (meta.contains("versions") && meta["versions"].is_array())
+        for (const auto& v : meta["versions"])
+            if (v.is_string())
+                versions.push_back(v.get<std::string>());
+    std::sort(versions.begin(), versions.end(), util::versions::newer);
+    versions.erase(std::unique(versions.begin(), versions.end()), versions.end());
+    meta["versions"] = std::move(versions);
+}
 } // namespace
 
 void FastMCP::mount(FastMCP& app, const std::string& prefix, bool as_proxy,
@@ -630,6 +730,9 @@ void FastMCP::mount(FastMCP& app, const std::string& prefix, bool as_proxy,
 {
     if (&app == this)
         throw ValidationError("Cannot mount a server onto itself");
+    std::set<const FastMCP*> seen;
+    if (app.contains_server(this, seen))
+        throw ValidationError("Cannot mount a server that would create a cycle");
     validate_tool_name_overrides(tool_names);
 
     if (as_proxy)
@@ -644,7 +747,7 @@ void FastMCP::mount(FastMCP& app, const std::string& prefix, bool as_proxy,
         // Create ProxyApp wrapper
         auto proxy = std::make_unique<ProxyApp>(client_factory, app.name(), app.version());
 
-        proxy_mounted_.push_back({prefix, std::move(proxy), std::move(tool_names)});
+        proxy_mounted_.push_back({prefix, std::move(proxy), std::move(tool_names), &app});
     }
     else
     {
@@ -893,8 +996,24 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info(bool include_shadowed
     return out;
 }
 
-Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforce_timeout) const
+Json FastMCP::invoke_tool(const std::string& name, const Json& args, bool enforce_timeout,
+                          std::optional<std::string> version) const
 {
+    if (version)
+    {
+        auto scope = std::make_shared<server::RequestScope>();
+        if (auto current = server::current_request_scope())
+            *scope = *current;
+        scope->server = this;
+        scope->tool_pin.emplace(name, *version);
+        if (!scope->meta)
+            scope->meta = Json::object();
+        (*scope->meta)["fastmcp"]["version"] = *version;
+        server::RequestScopeGuard guard(scope);
+        if (!find_tool_info(name))
+            throw NotFoundError("Tool version not found: " + name);
+        return invoke_tool(name, args, enforce_timeout);
+    }
     if (!tool_enabled(name))
         throw NotFoundError("tool not found: " + name);
     if (transforms_.empty())
@@ -944,10 +1063,61 @@ bool FastMCP::tool_enabled(const std::string& name) const
                        { return component_enabled(tool_ref(info)); });
 }
 
-bool FastMCP::may_read_resource(const std::string& uri) const
+std::string FastMCP::canonical_resource_uri(std::string uri, util::versions::Pin pin) const
+{
+    // A concrete resource owns its exact spelling, even when hidden. Only
+    // template matches can change the target of a read.
+    std::unordered_set<std::string> seen;
+    while (seen.insert(uri).second)
+    {
+        auto start = uri.find("://");
+        if (uri.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/",
+                start == std::string::npos ? 0 : start + 3) == std::string::npos ||
+            resources_.has(uri))
+            break;
+        std::optional<std::string> target;
+        if (auto local = resources_.match_template(uri, pin, template_allowed); local)
+            target = local->first->forward_uri(uri);
+        if (!target)
+        {
+            for (const auto& provider : providers_)
+                if (provider->has_resource_ignoring_visibility(uri))
+                    return uri;
+            for (const auto& provider : providers_)
+                if (auto templ = provider->get_resource_template_transformed(uri, pin);
+                    templ && template_allowed(*templ))
+                {
+                    target = templ->forward_uri(uri);
+                    if (target)
+                        break;
+                }
+        }
+        if (!target)
+            for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
+            {
+                if (!has_resource_prefix(uri, it->prefix))
+                    continue;
+                const auto child = strip_resource_prefix(uri, it->prefix);
+                auto resolved = it->app->canonical_resource_uri(child, pin);
+                if (resolved != child)
+                {
+                    target = add_resource_prefix(resolved, it->prefix);
+                    break;
+                }
+            }
+        if (!target || seen.count(*target))
+            break;
+        uri = std::move(*target);
+    }
+    return uri;
+}
+
+bool FastMCP::may_read_resource(const std::string& requested) const
 {
     if (!middleware_)
         return true;
+    const auto uri = canonical_resource_uri(requested);
     server::MiddlewareContext ctx;
     ctx.method = "resources/read";
     ctx.message = Json{{"method", "resources/read"}, {"params", {{"uri", uri}}}};
@@ -1239,13 +1409,13 @@ bool FastMCP::has_resource_prefix(const std::string& uri, const std::string& pre
 std::vector<std::pair<std::string, const tools::Tool*>> FastMCP::list_all_tools() const
 {
     std::vector<std::pair<std::string, const tools::Tool*>> result;
-    std::unordered_set<std::string> seen;
+    std::unordered_map<std::string, std::size_t> slots;
 
     provider_tools_cache_.clear();
 
     auto add_tool = [&](std::string name, const tools::Tool* tool)
     {
-        if (tool && !tool_allowed(*tool, name))
+        if (tool && (!matches_pin(*this, *tool, name) || !tool_allowed(*tool, name)))
             return;
         if (tool)
         {
@@ -1254,25 +1424,26 @@ std::vector<std::pair<std::string, const tools::Tool*>> FastMCP::list_all_tools(
             if (!component_enabled(ref))
                 return;
         }
-        if (seen.insert(name).second)
+        auto [it, inserted] = slots.emplace(name, result.size());
+        if (inserted)
             result.emplace_back(std::move(name), tool);
+        else if (tool && result[it->second].second &&
+                 util::versions::newer(tool->version(), result[it->second].second->version()))
+            result[it->second].second = tool;
     };
 
     // Add local tools first
     for (const auto& name : tools_.list_names())
-        add_tool(name, &tools_.get(name));
+        for (const auto& entry : tools_.versions(name))
+            add_tool(name, &entry.second);
 
     // Add tools from providers
     for (const auto& provider : providers_)
     {
-        for (const auto& tool : provider->list_tools_transformed())
+        for (const auto& tool : provider->list_tools_transformed(current_pin()))
         {
-            const auto& name = tool.name();
-            if (!tool_allowed(tool, name) || !component_enabled(ComponentRef::of(tool)) ||
-                !seen.insert(name).second)
-                continue;
             provider_tools_cache_.push_back(tool);
-            result.emplace_back(name, &provider_tools_cache_.back());
+            add_tool(tool.name(), &provider_tools_cache_.back());
         }
     }
 
@@ -1320,9 +1491,6 @@ std::vector<client::ToolInfo> FastMCP::list_all_tools_info() const
 std::vector<client::ToolInfo> FastMCP::list_aggregated_tools_info(bool include_shadowed) const
 {
     std::vector<client::ToolInfo> result;
-    std::unordered_set<std::string> seen;
-    auto first_listing = [&](const std::string& name)
-    { return seen.insert(name).second || include_shadowed; };
     auto maybe_dereference_schema = [this](const Json& schema) -> Json
     {
         if (!dereference_schemas_)
@@ -1340,8 +1508,6 @@ std::vector<client::ToolInfo> FastMCP::list_aggregated_tools_info(bool include_s
 
     auto append_tool_info = [&](const tools::Tool& tool, const std::string& name)
     {
-        if (!tool_allowed(tool, name) || !first_listing(name))
-            return;
         client::ToolInfo info;
         info.name = name;
         info.version = tool.version();
@@ -1384,29 +1550,30 @@ std::vector<client::ToolInfo> FastMCP::list_aggregated_tools_info(bool include_s
         result.push_back(info);
     };
 
-    // Add local tools first
-    for (const auto& name : tools_.list_names())
+    auto candidate = [&](const tools::Tool& tool)
     {
-        const auto& tool = tools_.get(name);
-        append_tool_info(tool, name);
-    }
-
-    // Add tools from providers
-    for (const auto& provider : providers_)
-        for (const auto& tool : provider->list_tools_transformed())
+        if (matches_pin(*this, tool, tool.name()) && tool_allowed(tool, tool.name()) &&
+            component_enabled(ComponentRef::of(tool)))
             append_tool_info(tool, tool.name());
+    };
+    for (const auto& name : tools_.list_names())
+        for (const auto& entry : tools_.versions(name))
+            candidate(entry.second);
+    for (const auto& provider : providers_)
+        for (const auto& tool : provider->list_tools_transformed(current_pin()))
+            candidate(tool);
 
     // Add tools from directly mounted apps
     for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
     {
         const auto& mounted = *it;
-        auto child_tools = mounted.app->list_all_tools_info(include_shadowed);
+        auto child_tools = mounted.app->list_all_tools_info(true);
 
         for (auto& tool_info : child_tools)
         {
             tool_info.name = exposed_tool_name(tool_info.name, mounted.prefix, mounted.tool_names);
             normalize_tool_info_schemas(tool_info);
-            if (first_listing(tool_info.name))
+            if (component_enabled(tool_ref(tool_info)))
                 result.push_back(tool_info);
         }
     }
@@ -1421,26 +1588,52 @@ std::vector<client::ToolInfo> FastMCP::list_aggregated_tools_info(bool include_s
         {
             tool_info.name =
                 exposed_tool_name(tool_info.name, proxy_mount.prefix, proxy_mount.tool_names);
+            if (auto pin = requested_version(*this, tool_info.name);
+                pin && util::versions::compare(tool_info.version, pin) != 0)
+            {
+                tool_info = util::versions::resolve_advertised(tool_info, pin);
+                if (util::versions::compare(tool_info.version, pin) != 0)
+                    continue;
+                tool_info.outputSchema.reset();
+            }
             normalize_tool_info_schemas(tool_info);
-            if (first_listing(tool_info.name))
+            if (component_enabled(tool_ref(tool_info)))
                 result.push_back(tool_info);
         }
     }
 
-    return result;
+    if (include_shadowed)
+        return result;
+
+    std::unordered_map<std::string, std::vector<std::string>> advertised;
+    for (const auto& info : result)
+        for (const auto& version : util::versions::advertised_versions(info._meta))
+            advertised[info.name].push_back(version);
+    std::vector<client::ToolInfo> selected;
+    for (auto& group : util::versions::dedupe_with_versions(
+             result, [](const auto& info) { return info.name; },
+             [](const auto& info) { return info.version; }))
+    {
+        if (auto it = advertised.find(group.item.name); it != advertised.end())
+            group.available_versions.insert(group.available_versions.end(), it->second.begin(),
+                                            it->second.end());
+        advertise_versions(group.item, std::move(group.available_versions));
+        selected.push_back(std::move(group.item));
+    }
+    return selected;
 }
 
-std::vector<resources::Resource> FastMCP::list_all_resources() const
+std::vector<resources::Resource> FastMCP::list_all_resources(util::versions::Pin pin,
+                                                             bool all_versions) const
 {
     std::vector<resources::Resource> result;
-    std::unordered_set<std::string> seen;
 
     auto add_resource = [&](const resources::Resource& res)
     {
-        if (!resource_allowed(res) || !component_enabled(ComponentRef::of(res)))
+        if (!util::versions::accepts(res.version, pin) || !resource_allowed(res) ||
+            !component_enabled(ComponentRef::of(res)))
             return;
-        if (seen.insert(res.uri).second)
-            result.push_back(res);
+        result.push_back(res);
     };
 
     // Add local resources first
@@ -1449,14 +1642,14 @@ std::vector<resources::Resource> FastMCP::list_all_resources() const
 
     // Add resources from providers
     for (const auto& provider : providers_)
-        for (const auto& res : provider->list_resources_transformed())
+        for (const auto& res : provider->list_resources_transformed(pin))
             add_resource(res);
 
     // Add resources from directly mounted apps
     for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
     {
         const auto& mounted = *it;
-        auto child_resources = mounted.app->list_all_resources();
+        auto child_resources = mounted.app->list_all_resources(pin, true);
 
         for (auto& res : child_resources)
         {
@@ -1489,21 +1682,24 @@ std::vector<resources::Resource> FastMCP::list_all_resources() const
                      (*res_info._meta)["ui"].is_object())
                 res.app = (*res_info._meta)["ui"].get<fastmcpp::AppConfig>();
             // Note: provider is not set - reading goes through invoke_tool routing
+            res.version = util::versions::resolve_advertised(res_info, pin).version;
+            res.available_versions = util::versions::advertised_versions(res_info._meta);
             add_resource(res);
         }
     }
 
     for (auto& res : synthesize_prefab_resources())
-        if (seen.insert(res.uri).second)
-            result.push_back(std::move(res));
+        result.push_back(std::move(res));
 
-    return result;
+    if (all_versions)
+        return result;
+    return util::versions::collapse(result, [](const auto& item) { return item.uri; });
 }
 
-std::vector<resources::ResourceTemplate> FastMCP::list_all_templates() const
+std::vector<resources::ResourceTemplate> FastMCP::list_all_templates(util::versions::Pin pin,
+                                                                     bool all_versions) const
 {
     std::vector<resources::ResourceTemplate> result;
-    std::unordered_set<std::string> seen;
     auto maybe_dereference_schema = [this](const Json& schema) -> Json
     {
         if (!dereference_schemas_)
@@ -1515,13 +1711,13 @@ std::vector<resources::ResourceTemplate> FastMCP::list_all_templates() const
 
     auto add_template = [&](const resources::ResourceTemplate& templ)
     {
-        if (!template_allowed(templ) || !component_enabled(ComponentRef::of(templ)))
+        if (!util::versions::accepts(templ.version, pin) || !template_allowed(templ) ||
+            !component_enabled(ComponentRef::of(templ)))
             return;
         resources::ResourceTemplate normalized = templ;
         if (!normalized.parameters.is_null())
             normalized.parameters = maybe_dereference_schema(normalized.parameters);
-        if (seen.insert(normalized.uri_template).second)
-            result.push_back(std::move(normalized));
+        result.push_back(std::move(normalized));
     };
 
     // Add local templates first
@@ -1530,20 +1726,21 @@ std::vector<resources::ResourceTemplate> FastMCP::list_all_templates() const
 
     // Add templates from providers
     for (const auto& provider : providers_)
-        for (const auto& templ : provider->list_resource_templates_transformed())
+        for (const auto& templ : provider->list_resource_templates_transformed(pin))
             add_template(templ);
 
     // Add templates from directly mounted apps
     for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
     {
         const auto& mounted = *it;
-        auto child_templates = mounted.app->list_all_templates();
+        auto child_templates = mounted.app->list_all_templates(pin, true);
 
         for (auto& templ : child_templates)
         {
             // Create copy with prefixed URI template
             resources::ResourceTemplate prefixed_templ = templ;
             prefixed_templ.uri_template = add_resource_prefix(templ.uri_template, mounted.prefix);
+            prefixed_templ.parse();
             add_template(prefixed_templ);
         }
     }
@@ -1560,6 +1757,7 @@ std::vector<resources::ResourceTemplate> FastMCP::list_all_templates() const
             resources::ResourceTemplate templ;
             templ.uri_template = add_resource_prefix(templ_info.uriTemplate, proxy_mount.prefix);
             templ.name = templ_info.name;
+            templ.parse();
             if (templ_info.description)
                 templ.description = *templ_info.description;
             if (templ_info.mimeType)
@@ -1577,79 +1775,65 @@ std::vector<resources::ResourceTemplate> FastMCP::list_all_templates() const
             else if (templ_info._meta && templ_info._meta->contains("ui") &&
                      (*templ_info._meta)["ui"].is_object())
                 templ.app = (*templ_info._meta)["ui"].get<fastmcpp::AppConfig>();
+            templ.version = util::versions::resolve_advertised(templ_info, pin).version;
+            templ.available_versions = util::versions::advertised_versions(templ_info._meta);
             add_template(templ);
         }
     }
 
-    return result;
+    if (all_versions)
+        return result;
+    return util::versions::collapse(result, [](const auto& item) { return item.uri_template; });
 }
 
-std::vector<std::pair<std::string, const prompts::Prompt*>> FastMCP::list_all_prompts() const
+std::vector<prompts::Prompt> FastMCP::list_prompt_components(util::versions::Pin pin,
+                                                             bool all_versions) const
 {
-    std::vector<std::pair<std::string, const prompts::Prompt*>> result;
-    std::unordered_set<std::string> seen;
-
-    provider_prompts_cache_.clear();
-
-    auto add_prompt = [&](std::string name, const prompts::Prompt* prompt)
+    std::vector<prompts::Prompt> result;
+    auto add_prompt = [&](const prompts::Prompt& prompt)
     {
-        if (prompt && !prompt_allowed(*prompt, name))
-            return;
-        if (prompt)
-        {
-            auto ref = ComponentRef::of(*prompt);
-            ref.name = name;
-            if (!component_enabled(ref))
-                return;
-        }
-        if (seen.insert(name).second)
-            result.emplace_back(std::move(name), prompt);
+        if (util::versions::accepts(prompt.version, pin) && prompt_allowed(prompt, prompt.name) &&
+            component_enabled(ComponentRef::of(prompt)))
+            result.push_back(prompt);
     };
 
-    // Add local prompts first
     for (const auto& prompt : prompts_.list())
-        add_prompt(prompt.name, &prompts_.get(prompt.name));
-
-    // Add prompts from providers
+        add_prompt(prompt);
     for (const auto& provider : providers_)
-    {
-        for (const auto& prompt : provider->list_prompts_transformed())
-        {
-            if (!prompt_allowed(prompt, prompt.name) ||
-                !component_enabled(ComponentRef::of(prompt)) || !seen.insert(prompt.name).second)
-                continue;
-            provider_prompts_cache_.push_back(prompt);
-            result.emplace_back(prompt.name, &provider_prompts_cache_.back());
-        }
-    }
-
-    // Add prompts from directly mounted apps
+        for (const auto& prompt : provider->list_prompts_transformed(pin))
+            add_prompt(prompt);
     for (auto it = mounted_.rbegin(); it != mounted_.rend(); ++it)
-    {
-        const auto& mounted = *it;
-        auto child_prompts = mounted.app->list_all_prompts();
-
-        for (const auto& [child_name, prompt] : child_prompts)
+        for (auto& prompt : it->app->list_prompt_components(pin, true))
         {
-            std::string prefixed_name = add_prefix(child_name, mounted.prefix);
-            add_prompt(prefixed_name, prompt);
+            prompt.name = add_prefix(prompt.name, it->prefix);
+            add_prompt(prompt);
         }
-    }
-
-    // Add prompts from proxy-mounted apps
-    // Note: We return nullptr for prompt pointer since proxy prompts are accessed via client
     for (auto it = proxy_mounted_.rbegin(); it != proxy_mounted_.rend(); ++it)
-    {
-        const auto& proxy_mount = *it;
-        auto proxy_prompts = proxy_mount.proxy->list_all_prompts();
-
-        for (const auto& prompt_info : proxy_prompts)
+        for (const auto& info : it->proxy->list_all_prompts())
         {
-            std::string prefixed_name = add_prefix(prompt_info.name, proxy_mount.prefix);
-            add_prompt(prefixed_name, nullptr);
+            prompts::Prompt prompt;
+            prompt.name = add_prefix(info.name, it->prefix);
+            prompt.description = info.description;
+            prompt.version = util::versions::resolve_advertised(info, pin).version;
+            prompt.available_versions = util::versions::advertised_versions(info._meta);
+            add_prompt(prompt);
         }
-    }
+    if (all_versions)
+        return result;
+    return util::versions::collapse(result, [](const auto& item) { return item.name; });
+}
 
+std::vector<std::pair<std::string, const prompts::Prompt*>>
+FastMCP::list_all_prompts(util::versions::Pin pin) const
+{
+    std::vector<std::pair<std::string, const prompts::Prompt*>> result;
+    provider_prompts_cache_.clear();
+    for (auto& prompt : list_prompt_components(pin))
+    {
+        provider_prompts_cache_.push_back(std::move(prompt));
+        const auto& stored = provider_prompts_cache_.back();
+        result.emplace_back(stored.name, &stored);
+    }
     return result;
 }
 
@@ -1683,16 +1867,45 @@ void FastMCP::namespace_resource_links(Json& result, const std::string& prefix)
 Json FastMCP::invoke_aggregated_tool(const std::string& name, const Json& args,
                                      bool enforce_timeout) const
 {
+    // A later mount or a provider may own the highest visible version.
+    // Carry that choice into nested middleware and the selected child.
+    if (!requested_version(*this, name) &&
+        (!providers_.empty() || !mounted_.empty() || !proxy_mounted_.empty()))
+    {
+        for (const auto& info : list_aggregated_tools_info(false))
+            if (info.name == name && info.version)
+            {
+                auto scope = std::make_shared<server::RequestScope>();
+                if (auto current = server::current_request_scope())
+                    *scope = *current;
+                scope->server = this;
+                scope->tool_pin.emplace(name, *info.version);
+                server::RequestScopeGuard guard(scope);
+                return invoke_aggregated_tool(name, args, enforce_timeout);
+            }
+    }
     // Try local tools first; one the caller may not use is absent to it
-    if (tools_.has(name) && tool_allowed(tools_.get(name), name))
-        return tools_.invoke(name, args, enforce_timeout);
+    if (tools_.has(name))
+        for (const auto& entry : tools_.versions(name))
+        {
+            const auto& tool = entry.second;
+            if (matches_pin(*this, tool, name) && tool_allowed(tool, name) &&
+                component_enabled(ComponentRef::of(tool)))
+                return tool.invoke(args, enforce_timeout);
+        }
 
     // Check provider tools
     for (const auto& provider : providers_)
     {
-        auto tool = provider->get_tool_transformed(name);
-        if (tool && tool_allowed(*tool, name))
+        auto tool = provider->get_tool_transformed(name, requested_version(*this, name));
+        if (tool && matches_pin(*this, *tool, name) && tool_allowed(*tool, name) &&
+            component_enabled(ComponentRef::of(*tool)))
             return tool->invoke(args, enforce_timeout);
+        if (!tool || tool->version())
+            for (const auto& candidate : provider->list_tools_transformed(current_pin()))
+                if (candidate.name() == name && matches_pin(*this, candidate, name) &&
+                    tool_allowed(candidate, name) && component_enabled(ComponentRef::of(candidate)))
+                    return candidate.invoke(args, enforce_timeout);
     }
 
     // Check directly mounted apps (in reverse order - last mounted takes precedence)
@@ -1730,7 +1943,8 @@ Json FastMCP::invoke_aggregated_tool(const std::string& name, const Json& args,
 
         try
         {
-            return invoke_proxy_tool(*proxy_mount.proxy, try_name, args, enforce_timeout);
+            return invoke_proxy_tool(*proxy_mount.proxy, try_name, args, enforce_timeout,
+                                     requested_version(*this, name));
         }
         catch (const NotFoundError&)
         {
@@ -1773,11 +1987,11 @@ std::optional<FastMCP::ToolInvoker> FastMCP::find_tool_by_hash(const std::string
         std::set<std::string> names;
         for (const auto& tool : candidates)
         {
-            if (!tool_allowed(tool, tool.name()) ||
+            if (!tool_allowed(tool, tool.name()) || !component_enabled(ComponentRef::of(tool)) ||
                 !apps::is_app_tool_with_identity(apps::effective_meta(tool), digest))
                 continue;
             names.insert(tool.name());
-            if (!best || tool.version() > best->version())
+            if (!best || util::versions::compare(tool.version(), best->version()) > 0)
                 best = tool;
         }
         if (names.size() > 1)
@@ -1789,7 +2003,8 @@ std::optional<FastMCP::ToolInvoker> FastMCP::find_tool_by_hash(const std::string
 
     std::vector<tools::Tool> local_tools;
     for (const auto& tool_name : tools_.list_names())
-        local_tools.push_back(tools_.get(tool_name));
+        for (const auto& entry : tools_.versions(tool_name))
+            local_tools.push_back(entry.second);
     pick(local_tools);
     for (const auto& provider : providers_)
         pick(provider->list_tools_transformed());
@@ -1838,7 +2053,7 @@ void FastMCP::collect_prefab_tools(std::vector<std::pair<std::string, Json>>& ou
 {
     auto consider = [&](const tools::Tool& tool, const std::string& name)
     {
-        if (!tool_allowed(tool, name))
+        if (!tool_allowed(tool, name) || !component_enabled(ComponentRef::of(tool)))
             return;
         Json meta = apps::effective_meta(tool);
         if (apps::is_prefab_tool(meta))
@@ -1891,23 +2106,63 @@ std::optional<resources::Resource> FastMCP::synthesize_prefab_resource(const std
     return std::nullopt;
 }
 
-resources::ResourceContent FastMCP::read_resource(const std::string& uri, const Json& params) const
+resources::ResourceContent FastMCP::read_resource(const std::string& requested, const Json& params,
+                                                  util::versions::Pin pin) const
 {
-    if (!resource_enabled(uri))
+    if (!pin)
+        pin = util::versions::component_pin(params);
+    const auto uri = canonical_resource_uri(requested, pin);
+    if (!resource_enabled(uri, pin))
         throw HiddenResourceError("Unknown resource: " + uri);
     if (auto renderer = synthesize_prefab_resource(uri))
         return renderer->provider(params);
 
-    // Try local resources first. A concrete resource the caller may not read
-    // is hidden: not found, and no template serves its URI instead.
-    if (resources_.has(uri) && !resource_allowed(resources_.get(uri)))
+    // Select across sources before routing, without bypassing mounted middleware.
+    bool concrete = false;
+    util::versions::Pin selected;
+    if (!mounted_.empty() || !providers_.empty() || !proxy_mounted_.empty())
+    {
+        for (const auto& res : list_all_resources(pin))
+            if (res.uri == uri)
+            {
+                concrete = true;
+                selected = res.version;
+                break;
+            }
+        if (!concrete)
+        {
+            for (const auto& templ : list_all_templates(pin))
+                if (templ.match(uri) && util::versions::newer(templ.version, selected))
+                    selected = templ.version;
+        }
+    }
+    // A hidden concrete resource must never fall through to a matching template.
+    if (!concrete && selected && resources_.has(uri, pin) &&
+        !resources_.find(uri, pin, resource_allowed))
+        throw HiddenResourceError("Unknown resource: " + uri);
+    if (selected)
+        pin = selected;
+    const auto allowed = [&](const resources::Resource& res)
+    {
+        return (!selected || res.version == selected) && resource_allowed(res) &&
+               component_enabled(ComponentRef::of(res));
+    };
+    const auto allowed_template = [&](const resources::ResourceTemplate& templ)
+    {
+        return !concrete && (!selected || templ.version == selected) && template_allowed(templ) &&
+               component_enabled(ComponentRef::of(templ));
+    };
+    if ((selected ? resources_.exact(uri, selected) != nullptr : resources_.has(uri, pin)) &&
+        !resources_.find(uri, pin, allowed))
         throw HiddenResourceError("Unknown resource: " + uri);
     try
     {
-        return resources_.read(uri, params, template_allowed);
+        return resources_.read(uri, params, allowed_template, pin, allowed);
     }
     catch (const ResourceSecurityError&)
     {
+        if (uri != requested)
+            throw ResourceSecurityError("Unknown resource: '" + requested + "'");
         throw;
     }
     catch (const NotFoundError&)
@@ -1919,9 +2174,12 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
     // NotFound and must not fall through to a template (or later provider) matching the URI.
     for (const auto& provider : providers_)
     {
-        if (auto res = provider->get_resource_transformed(uri))
+        auto res = provider->get_resource_transformed(uri, pin);
+        if (res)
         {
-            if (!resource_allowed(*res))
+            if (selected && res->version != selected)
+                continue;
+            if (!allowed(*res))
                 throw HiddenResourceError("Unknown resource: " + uri);
             if (res->provider)
             {
@@ -1932,23 +2190,25 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
             }
             return resources::ResourceContent{uri, res->mime_type, std::string{}};
         }
-        if (provider->has_resource_ignoring_visibility(uri))
+        if (provider->has_resource_ignoring_visibility(uri, pin))
             throw HiddenResourceError("Unknown resource: " + uri);
     }
 
     for (const auto& provider : providers_)
     {
-        if (auto templ = provider->get_resource_template_transformed(uri))
+        if (concrete)
+            break;
+        auto templ = provider->get_resource_template_transformed(uri, pin);
+        if (templ)
         {
             auto match_params = templ->match(uri);
-            if (!match_params || !template_allowed(*templ))
+            if (!match_params || !allowed_template(*templ))
                 continue;
-            resources::enforce_resource_security(templ->security, *match_params, uri,
-                                                 resource_security());
+            templ->enforce_security(*match_params, uri, resource_security());
 
             // Matched values are string-typed; coerce them per-param against the
             // template's parameter schema.
-            Json merged_params = templ->build_typed_params(*match_params);
+            Json merged_params = templ->build_typed_params(*match_params, uri);
             for (const auto& [key, value] : params.items())
                 merged_params[key] = value;
 
@@ -1976,7 +2236,7 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
 
             try
             {
-                return read_child_resource(*mounted.app, child_uri, params);
+                return read_child_resource(*mounted.app, child_uri, params, pin);
             }
             catch (const HiddenResourceError&)
             {
@@ -1996,7 +2256,7 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
             // No prefix - try direct lookup
             try
             {
-                return read_child_resource(*mounted.app, uri, params);
+                return read_child_resource(*mounted.app, uri, params, pin);
             }
             catch (const HiddenResourceError&)
             {
@@ -2028,7 +2288,7 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
 
         try
         {
-            auto result = proxy_mount.proxy->read_resource(try_uri);
+            auto result = proxy_mount.proxy->read_resource(try_uri, pin);
             if (!result.contents.empty())
             {
                 // Convert ReadResourceResult to ResourceContent
@@ -2089,46 +2349,59 @@ resources::ResourceContent FastMCP::read_resource(const std::string& uri, const 
     throw NotFoundError("resource not found: " + uri);
 }
 
-std::vector<prompts::PromptMessage> FastMCP::get_prompt(const std::string& name,
-                                                        const Json& args) const
+std::vector<prompts::PromptMessage> FastMCP::get_prompt(const std::string& name, const Json& args,
+                                                        util::versions::Pin pin) const
 {
-    return get_prompt_result(name, args).messages;
+    return get_prompt_result(name, args, pin).messages;
 }
 
-prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const Json& args) const
+prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const Json& args,
+                                                 util::versions::Pin pin) const
 {
-    if (has_visibility_rules())
+    util::versions::Pin selected;
+    if (has_visibility_rules() || !providers_.empty() || !mounted_.empty() ||
+        !proxy_mounted_.empty())
     {
-        bool listed = false;
-        bool enabled = false;
-        for (const auto& [listed_name, prompt] : list_prompts_ignoring_visibility())
-            if (listed_name == name)
+        bool visible = false;
+        for (const auto& prompt : list_prompt_components(pin))
+            if (prompt.name == name)
             {
-                listed = true;
-                ComponentRef ref = prompt ? ComponentRef::of(*prompt)
-                                          : ComponentRef{ComponentKind::Prompt, name, {}, {}, {}};
-                ref.name = name;
-                enabled = enabled || component_enabled(ref);
+                visible = true;
+                selected = prompt.version;
+                break;
             }
-        if (listed && !enabled)
-            throw NotFoundError("prompt not found: " + name);
+        if (!visible && has_visibility_rules())
+        {
+            IgnoreVisibility ignore;
+            for (const auto& prompt : list_prompt_components(pin))
+                if (prompt.name == name)
+                    throw NotFoundError("prompt not found: " + name);
+        }
     }
-    // Try local prompts first; one the caller may not use is absent to it
-    if (prompts_.has(name) && prompt_allowed(prompts_.get(name), name))
+    if (selected)
+        pin = selected;
+    const auto allowed = [&](const prompts::Prompt& p)
     {
-        const auto& prompt = prompts_.get(name);
+        return (!selected || p.version == selected) && prompt_allowed(p, name) &&
+               component_enabled(ComponentRef::of(p));
+    };
+    if (auto prompt = prompts_.find(name, pin, allowed))
+    {
         prompts::PromptResult out;
-        out.messages = prompts_.render(name, args);
-        out.description = prompt.description;
-        out.meta = prompt.meta;
+        if (prompt->generator)
+            out.messages = prompt->generator(args);
+        else
+            out.messages = {prompts::PromptMessage{"user", prompt->template_string()}};
+        out.description = prompt->description;
+        out.meta = prompt->meta;
         return out;
     }
 
     // Check provider prompts
     for (const auto& provider : providers_)
     {
-        auto prompt = provider->get_prompt_transformed(name);
-        if (!prompt || !prompt_allowed(*prompt, name))
+        auto prompt = provider->get_prompt_transformed(name, pin);
+        if (!prompt || !allowed(*prompt))
             continue;
 
         prompts::PromptResult out;
@@ -2137,7 +2410,7 @@ prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const 
         if (prompt->generator)
             out.messages = prompt->generator(args);
         else
-            out.messages = {{{"user", prompt->template_string()}}};
+            out.messages = {prompts::PromptMessage{"user", prompt->template_string()}};
         return out;
     }
 
@@ -2160,7 +2433,11 @@ prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const 
 
         try
         {
-            return get_child_prompt(*mounted.app, try_name, args);
+            auto result = get_child_prompt(*mounted.app, try_name, args, pin);
+            for (auto& msg : result.messages)
+                if (msg.resource_link)
+                    namespace_resource_links(*msg.resource_link, mounted.prefix);
+            return result;
         }
         catch (const NotFoundError&)
         {
@@ -2184,7 +2461,7 @@ prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const 
 
         try
         {
-            auto result = proxy_mount.proxy->get_prompt(try_name, args);
+            auto result = proxy_mount.proxy->get_prompt(try_name, args, pin);
 
             prompts::PromptResult out;
             out.description = result.description;
@@ -2201,6 +2478,11 @@ prompts::PromptResult FastMCP::get_prompt_result(const std::string& name, const 
                 {
                     if (auto* text = std::get_if<client::TextContent>(&pm.content[0]))
                         msg.content = text->text;
+                    else if (auto* link = std::get_if<client::ResourceLinkContent>(&pm.content[0]))
+                    {
+                        msg.resource_link = link->link;
+                        namespace_resource_links(*msg.resource_link, proxy_mount.prefix);
+                    }
                 }
 
                 out.messages.push_back(std::move(msg));
@@ -2424,7 +2706,7 @@ FastMCP::list_prompts_ignoring_visibility() const
     return list_all_prompts();
 }
 
-bool FastMCP::resource_enabled(const std::string& uri) const
+bool FastMCP::resource_enabled(const std::string& uri, util::versions::Pin pin) const
 {
     if (!has_visibility_rules())
         return true;
@@ -2432,12 +2714,19 @@ bool FastMCP::resource_enabled(const std::string& uri) const
     std::vector<resources::ResourceTemplate> templates;
     {
         IgnoreVisibility ignore;
-        resources = list_all_resources();
-        templates = list_all_templates();
+        resources = list_all_resources(pin, true);
+        templates = list_all_templates(pin, true);
     }
+    bool listed = false;
     for (const auto& res : resources)
         if (res.uri == uri)
-            return component_enabled(ComponentRef::of(res));
+        {
+            listed = true;
+            if (component_enabled(ComponentRef::of(res)))
+                return true;
+        }
+    if (listed)
+        return false;
     for (auto& templ : templates)
     {
         bool matched = templ.match(uri).has_value();
@@ -2447,9 +2736,13 @@ bool FastMCP::resource_enabled(const std::string& uri) const
             matched = templ.match(uri).has_value();
         }
         if (matched)
-            return component_enabled(ComponentRef::of(templ));
+        {
+            listed = true;
+            if (component_enabled(ComponentRef::of(templ)))
+                return true;
+        }
     }
-    return true;
+    return !listed;
 }
 
 } // namespace fastmcpp
@@ -2505,51 +2798,91 @@ FastMCP::Lifespan FastMCP::Lifespan::operator|(Lifespan other) const
 void FastMCP::set_lifespan(Lifespan lifespan)
 {
     std::lock_guard<std::mutex> lock(lifespan_->mutex);
-    if (lifespan_->running)
+    if (lifespan_->running || lifespan_->transitioning)
         throw std::logic_error("set_lifespan: the lifespan is running");
     lifespan_->lifespan = std::move(lifespan);
 }
 
 void FastMCP::start_lifespan()
 {
+    acquire_lifespan(false);
+}
+void FastMCP::stop_lifespan()
+{
+    release_lifespan();
+}
+
+void FastMCP::acquire_lifespan(bool shared)
+{
     std::optional<Lifespan> lifespan;
     {
-        std::lock_guard<std::mutex> lock(lifespan_->mutex);
+        std::unique_lock<std::mutex> lock(lifespan_->mutex);
+        lifespan_->ready.wait(lock, [&] { return !lifespan_->transitioning; });
         if (lifespan_->running)
+        {
+            if (shared)
+                ++lifespan_->users;
             return;
-        lifespan_->running = true;
+        }
         lifespan = lifespan_->lifespan;
+        lifespan_->transitioning = true;
     }
     std::size_t started_children = 0;
+    server::EventsExtension* workers = nullptr;
     try
     {
         for (; started_children < mounted_.size(); ++started_children)
-            mounted_[started_children].app->start_lifespan();
+            mounted_[started_children].app->acquire_lifespan(true);
+        for (const auto& extension : extensions())
+            if ((workers = dynamic_cast<server::EventsExtension*>(extension.get())))
+            {
+                workers->start_workers();
+                break;
+            }
         Json result = lifespan && lifespan->startup ? lifespan->startup(*this) : Json::object();
         std::lock_guard<std::mutex> lock(lifespan_->mutex);
         lifespan_->result = result.is_object() ? result : Json::object();
+        lifespan_->users = 1;
+        lifespan_->running = true;
+        lifespan_->transitioning = false;
+        lifespan_->ready.notify_all();
     }
     catch (...)
     {
+        if (workers)
+            workers->stop_workers();
         for (std::size_t i = started_children; i > 0; --i)
-            mounted_[i - 1].app->stop_lifespan();
+            try
+            {
+                mounted_[i - 1].app->release_lifespan();
+            }
+            catch (...)
+            { /* Preserve the startup exception. */
+            }
         std::lock_guard<std::mutex> lock(lifespan_->mutex);
         lifespan_->running = false;
+        lifespan_->transitioning = false;
+        lifespan_->ready.notify_all();
         throw;
     }
 }
 
-void FastMCP::stop_lifespan()
+void FastMCP::release_lifespan()
 {
     std::optional<Lifespan> lifespan;
     Json result;
     {
-        std::lock_guard<std::mutex> lock(lifespan_->mutex);
-        if (!lifespan_->running)
+        std::unique_lock<std::mutex> lock(lifespan_->mutex);
+        lifespan_->ready.wait(lock, [&] { return !lifespan_->transitioning; });
+        if (!lifespan_->running || --lifespan_->users != 0)
             return;
         lifespan = lifespan_->lifespan;
         result = lifespan_->result;
+        lifespan_->transitioning = true;
     }
+    for (const auto& extension : extensions())
+        if (auto* workers = dynamic_cast<server::EventsExtension*>(extension.get()))
+            workers->stop_workers();
     std::exception_ptr first;
     try
     {
@@ -2564,7 +2897,7 @@ void FastMCP::stop_lifespan()
     {
         try
         {
-            it->app->stop_lifespan();
+            it->app->release_lifespan();
         }
         catch (...)
         {
@@ -2575,6 +2908,8 @@ void FastMCP::stop_lifespan()
     {
         std::lock_guard<std::mutex> lock(lifespan_->mutex);
         lifespan_->running = false;
+        lifespan_->transitioning = false;
+        lifespan_->ready.notify_all();
         lifespan_->result = Json::object();
     }
     if (first)

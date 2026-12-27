@@ -611,6 +611,16 @@ HostOriginRejecter install_host_origin_guard(httplib::Server& svr, HostOriginGua
 
     auto state = std::make_shared<GuardState>(GuardState{std::move(guard), std::move(bound_host)});
 
+    // Guard replies have no media type. httplib adds a default for nonempty bodies
+    // immediately before the post-routing hook.
+    svr.set_post_routing_handler(
+        [state](const httplib::Request& req, httplib::Response& res)
+        {
+            if ((res.status == 403 || res.status == 421) &&
+                evaluate(*state, req) != HostOriginVerdict::Allow)
+                res.headers.erase("Content-Type");
+        });
+
     svr.set_pre_routing_handler(
         [state](const httplib::Request& req,
                 httplib::Response& res) -> httplib::Server::HandlerResponse

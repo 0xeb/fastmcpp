@@ -168,8 +168,17 @@ const providers::Provider* resource_owner(const FastMCP& app, const std::string&
         return nullptr;
     for (const auto& provider : app.providers())
     {
-        if (provider->get_resource_transformed(uri))
+        if (auto resource = provider->get_resource_transformed(uri))
+        {
+            if (!app.component_enabled(providers::transforms::ComponentRef::of(*resource)) ||
+                !server::component_auth_allows(
+                    resource->auth,
+                    server::AuthComponent{
+                        "resource", uri,
+                        std::set<std::string>(resource->tags.begin(), resource->tags.end())}))
+                return nullptr;
             return provider.get();
+        }
         if (provider->has_resource_ignoring_visibility(uri))
             return nullptr;
     }
@@ -264,7 +273,7 @@ struct MountedSource : SkillsExtension::Source
         for (auto& record : *entry.resources)
         {
             const std::string uri = add_prefix(record.uri, prefix);
-            if (!routes_to_mount(parent, index, uri))
+            if (!routes_to_mount(parent, index, uri) || !parent.may_read_resource(uri))
                 return std::nullopt;
             record.uri = uri;
         }
@@ -324,6 +333,40 @@ std::vector<std::shared_ptr<server::ServerExtension>>
 SkillManifestProvider::required_extensions() const
 {
     return {std::make_shared<SkillsExtension>()};
+}
+
+namespace
+{
+// A skills/list or skills/get resolves many files through the same providers.
+// Retain each validated snapshot for these lookups and the identity pass.
+using Manifests = std::map<std::string, SkillManifest>;
+struct ManifestScope;
+thread_local ManifestScope* active_scope = nullptr;
+struct ManifestScope
+{
+    ManifestScope* previous = active_scope;
+    std::map<const SkillManifestProvider*, std::shared_ptr<const Manifests>> snapshots;
+    ManifestScope()
+    {
+        active_scope = this;
+    }
+    ~ManifestScope()
+    {
+        active_scope = previous;
+    }
+};
+} // namespace
+
+std::shared_ptr<const Manifests> SkillManifestProvider::snapshot() const
+{
+    if (active_scope)
+    {
+        auto& existing = active_scope->snapshots[this];
+        if (!existing)
+            existing = std::make_shared<Manifests>(validated_manifests());
+        return existing;
+    }
+    return std::make_shared<Manifests>(validated_manifests());
 }
 
 std::map<std::string, SkillManifest> SkillManifestProvider::validated_manifests() const
@@ -391,7 +434,8 @@ resources::Resource manifest_resource(const std::string& path, const SkillManife
 std::vector<resources::Resource> SkillManifestProvider::list_resources() const
 {
     std::vector<resources::Resource> out;
-    for (const auto& [path, manifest] : validated_manifests())
+    auto current = snapshot();
+    for (const auto& [path, manifest] : *current)
     {
         for (const auto& [file_path, file] : manifest.files())
             out.push_back(file_resource(path, manifest, file_path, file));
@@ -402,7 +446,8 @@ std::vector<resources::Resource> SkillManifestProvider::list_resources() const
 
 std::optional<resources::Resource> SkillManifestProvider::get_resource(const std::string& uri) const
 {
-    auto manifests = validated_manifests();
+    auto current = snapshot();
+    const auto& manifests = *current;
     auto located = locate(uri, manifests);
     if (!located)
         return std::nullopt;
@@ -420,15 +465,19 @@ bool SkillManifestProvider::is_served(const FastMCP& server, const std::string& 
                                       const SkillManifest& manifest) const
 {
     for (const auto& [file_path, _] : manifest.files())
-        if (resource_owner(server, skill_file_uri(path, file_path)) != this)
+    {
+        const auto uri = skill_file_uri(path, file_path);
+        if (resource_owner(server, uri) != this || !server.may_read_resource(uri))
             return false;
+    }
     return true;
 }
 
 std::vector<MCPSkill> SkillManifestProvider::list_skill_entries(const FastMCP& server) const
 {
     std::vector<MCPSkill> out;
-    for (const auto& [path, manifest] : validated_manifests())
+    auto current = snapshot();
+    for (const auto& [path, manifest] : *current)
         if (is_served(server, path, manifest))
             out.push_back(manifest.to_mcp_skill(path));
     return out;
@@ -437,7 +486,8 @@ std::vector<MCPSkill> SkillManifestProvider::list_skill_entries(const FastMCP& s
 std::optional<MCPSkill> SkillManifestProvider::get_skill_entry(const FastMCP& server,
                                                                const std::string& uri) const
 {
-    for (const auto& [path, manifest] : validated_manifests())
+    auto current = snapshot();
+    for (const auto& [path, manifest] : *current)
         if (skill_file_uri(path, "SKILL.md") == uri && is_served(server, path, manifest))
             return manifest.to_mcp_skill(path);
     return std::nullopt;
@@ -447,7 +497,8 @@ std::vector<std::string>
 SkillManifestProvider::skill_uris(const std::optional<std::string>& uri) const
 {
     std::vector<std::string> out;
-    for (const auto& [path, _] : validated_manifests())
+    auto current = snapshot();
+    for (const auto& [path, _] : *current)
     {
         auto skill_uri = skill_file_uri(path, "SKILL.md");
         if (!uri || *uri == skill_uri)
@@ -798,6 +849,7 @@ std::vector<std::string> SkillsExtension::identities(const std::optional<std::st
 
 std::vector<MCPSkill> SkillsExtension::list_entries() const
 {
+    ManifestScope scope;
     const FastMCP& app = server();
     std::vector<MCPSkill> entries;
     for (const auto& source : sources())
@@ -836,6 +888,7 @@ std::vector<MCPSkill> SkillsExtension::list_entries() const
 
 std::optional<MCPSkill> SkillsExtension::get_entry(const std::string& uri) const
 {
+    ManifestScope scope;
     auto ids = identities(uri);
     if (std::count(ids.begin(), ids.end(), uri) != 1)
         return std::nullopt;

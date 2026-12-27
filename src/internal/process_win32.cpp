@@ -182,6 +182,23 @@ static std::string build_command_line(const std::string& executable,
     return cmdline;
 }
 
+int run_attached(const std::string& executable, const std::vector<std::string>& args)
+{
+    auto command = utf8_to_wide(build_command_line(executable, args));
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr,
+                        &startup, &child))
+        return -1;
+    CloseHandle(child.hThread);
+    DWORD status = 1;
+    if (WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0)
+        GetExitCodeProcess(child.hProcess, &status);
+    CloseHandle(child.hProcess);
+    return static_cast<int>(status);
+}
+
 static std::string resolve_executable_for_spawn(const std::string& executable,
                                                 const ProcessOptions& options)
 {

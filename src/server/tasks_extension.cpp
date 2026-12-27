@@ -1,12 +1,19 @@
 #include "fastmcpp/server/tasks_extension.hpp"
 
+#include "auth_detail.hpp"
 #include "fastmcpp/app.hpp"
+#include "fastmcpp/client/auth.hpp"
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/mcp/envelope.hpp"
+#include "fastmcpp/mcp/handler.hpp"
 #include "fastmcpp/mcp/input_required.hpp"
 #include "fastmcpp/mcp/tasks.hpp"
 #include "fastmcpp/protocol.hpp"
+#include "fastmcpp/server/middleware_pipeline.hpp"
+#include "fastmcpp/server/request_scope.hpp"
+#include "fastmcpp/skills/skill.hpp"
 #include "fastmcpp/util/crypto.hpp"
+#include "redis_connection.hpp"
 
 #include <condition_variable>
 #include <cstdio>
@@ -74,12 +81,63 @@ McpError task_not_found(const std::string& task_id)
     return McpError(mcp::kInvalidParams, "Task " + task_id + " not found");
 }
 
-std::optional<TaskSupport> task_support_of(const FastMCP& app, const std::string& name)
+std::optional<std::string> task_scope()
 {
-    for (const auto& [tool_name, tool] : app.list_all_tools())
-        if (tool_name == name && tool)
-            return tool->task_support();
-    return std::nullopt;
+    const auto* token = current_access_token();
+    if (!token)
+        return std::nullopt;
+    const auto& claims = token->claims;
+    const std::string sub = claims.contains("sub") && auth::detail::truthy(claims["sub"])
+                                ? auth::detail::py_str(claims["sub"])
+                                : token->subject.value_or("");
+    if (sub.empty())
+        return Json::array(
+                   {token->client_id, "token", client::auth::detail::sha256_hex(token->token)})
+            .dump();
+    const Json issuer = claims.contains("iss") && !claims["iss"].is_null()
+                            ? Json(auth::detail::py_str(claims["iss"]))
+                            : Json(nullptr);
+    // A structured key also keeps delimiter characters in client ids unambiguous.
+    return Json::array({token->client_id, issuer, sub}).dump();
+}
+
+struct MountStep
+{
+    const FastMCP* child;
+    std::string name;
+    std::string prefix;
+};
+
+// Identify the actual selected registration, even when two mounts expose
+// the same name. This lookup never reruns a provider or a tool body.
+bool mount_path(const FastMCP& app, const std::string& exposed, const tools::Tool* target,
+                std::vector<MountStep>& path)
+{
+    if (!app.transforms().empty())
+        return false;
+    if (app.tools().has(exposed))
+        for (const auto& entry : app.tools().versions(exposed))
+            if (&entry.second == target)
+                return true;
+    for (auto it = app.mounted().rbegin(); it != app.mounted().rend(); ++it)
+    {
+        const auto prefix = it->prefix.empty() ? "" : it->prefix + "_";
+        if (exposed.compare(0, prefix.size(), prefix) != 0)
+            continue;
+        auto local = exposed.substr(prefix.size());
+        if (it->tool_names)
+            for (const auto& [original, renamed] : *it->tool_names)
+                if (renamed == local)
+                {
+                    local = original;
+                    break;
+                }
+        path.push_back({it->app, local, it->prefix});
+        if (mount_path(*it->app, local, target, path))
+            return true;
+        path.pop_back();
+    }
+    return false;
 }
 
 } // namespace
@@ -103,6 +161,7 @@ struct TasksExtension::Impl
     struct Task
     {
         std::string id;
+        std::optional<std::string> principal;
         std::string tool_name;
         Json arguments;
         std::function<Json(const Json&)> run_tool;
@@ -110,6 +169,7 @@ struct TasksExtension::Impl
         State state{State::Working};
         bool cancelled{false};
         bool running{false};
+        bool unpublished{false};
         int leg{1};
         std::string status_message;
         Json result;
@@ -120,7 +180,15 @@ struct TasksExtension::Impl
         std::chrono::steady_clock::time_point touched{std::chrono::steady_clock::now()};
     };
 
-    explicit Impl(TasksExtensionOptions opts) : options(opts) {}
+    explicit Impl(TasksExtensionOptions opts) : options(std::move(opts))
+    {
+        if (!options.redis_url.empty())
+        {
+            if (options.redis_command)
+                throw std::invalid_argument("Specify only one Redis task backend");
+            options.redis_command = event_detail::redis_command(options.redis_url);
+        }
+    }
 
     TasksExtensionOptions options;
     std::mutex mutex;
@@ -136,6 +204,79 @@ struct TasksExtension::Impl
         return options.execution_ttl.count();
     }
 
+    // Docket-style auth/anon prefixes with a private suffix. Only the wire
+    // snapshot is shared, never credentials or executable continuations.
+    // Check the previous status and replace the snapshot in one operation.
+    // A cancelled task cannot be resurrected by a late worker or vice versa.
+    Json exchange_snapshot(const std::optional<std::string>& principal, const std::string& id,
+                           const char* operation, const Json& next = nullptr) const
+    {
+        static constexpr auto script = R"lua(-- fastmcpp task snapshot v1
+local key = KEYS[1]
+local status = redis.call('HGET', key, 'status')
+if ARGV[1] == 'create' then
+    if status then return false end
+elseif not status then
+    return false
+end
+if ARGV[1] ~= 'get' and status ~= 'completed' and status ~= 'failed' and status ~= 'cancelled' then
+    redis.call('HSET', key, 'status', ARGV[3], 'snapshot', ARGV[4])
+end
+redis.call('PEXPIRE', key, ARGV[2])
+return redis.call('HGET', key, 'snapshot')
+)lua";
+        const std::string scope =
+            principal ? "auth:" + skills::percent_encode(*principal, false) : "anon";
+        const auto key = skills::percent_encode(options.redis_name, false) +
+                         ":fastmcp:task:" + scope + ":" + skills::percent_encode(id, false) +
+                         ":fastmcpp:v1";
+        const auto ttl = std::to_string((options.execution_ttl + kRetentionBuffer).count());
+        try
+        {
+            auto reply =
+                options.redis_command({"EVAL", script, "1", key, operation, ttl,
+                                       next.is_null() ? "" : next.at("status").get<std::string>(),
+                                       next.is_null() ? "" : next.dump()},
+                                      std::chrono::milliseconds(0));
+            if (!reply.is_null())
+            {
+                auto stored = Json::parse(reply.get<std::string>());
+                if (stored.at("taskId") == id && stored.at("status").is_string())
+                    return stored;
+                throw std::runtime_error("Invalid task snapshot");
+            }
+        }
+        catch (...)
+        {
+            throw McpError(mcp::kInternalError, "Redis task storage unavailable");
+        }
+        throw task_not_found(id);
+    }
+
+    void publish(Task& task)
+    {
+        if (!options.redis_command)
+            return;
+        task.unpublished = true;
+        auto stored = exchange_snapshot(task.principal, task.id, "publish", snapshot(task));
+        task.unpublished = false;
+        task.cancelled = stored.at("status") == "cancelled";
+    }
+
+    // Do not let backend failures terminate a worker. Retry when queried on
+    // the originating instance or at graceful shutdown.
+    void publish_background(Task& task)
+    {
+        try
+        {
+            publish(task);
+        }
+        catch (const std::exception&)
+        {
+            task.unpublished = true;
+        }
+    }
+
     void shutdown()
     {
         {
@@ -148,6 +289,24 @@ struct TasksExtension::Impl
             if (worker.joinable())
                 worker.join();
         workers.clear();
+        if (options.redis_command)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto& [id, task] : tasks)
+            {
+                if (!task->cancelled &&
+                    (task->state == State::Working || task->state == State::InputRequired))
+                {
+                    task->state = State::Failed;
+                    task->status_message = "Task worker shut down before completion";
+                    task->error = {{"code", mcp::kInternalError},
+                                   {"message", task->status_message}};
+                    task->unpublished = true;
+                }
+                if (task->unpublished)
+                    publish_background(*task);
+            }
+        }
     }
 
     /// Caller holds `mutex`.
@@ -177,7 +336,7 @@ struct TasksExtension::Impl
     {
         purge_expired();
         auto it = tasks.find(task_id);
-        if (it == tasks.end())
+        if (it == tasks.end() || it->second->principal != task_scope())
             throw task_not_found(task_id);
         it->second->touched = std::chrono::steady_clock::now();
         return it->second;
@@ -196,8 +355,11 @@ struct TasksExtension::Impl
         auto* self = static_cast<Impl*>(ctx);
         std::lock_guard<std::mutex> lock(self->mutex);
         auto it = self->tasks.find(task_id);
-        if (it != self->tasks.end())
+        if (it != self->tasks.end() && !it->second->cancelled)
+        {
             it->second->status_message = message;
+            self->publish_background(*it->second);
+        }
     }
 
     void worker_loop()
@@ -220,6 +382,27 @@ struct TasksExtension::Impl
                 task = it->second;
                 if (task->cancelled || task->leg != queued_leg || task->state != State::Working)
                     continue;
+                if (options.redis_command)
+                {
+                    try
+                    {
+                        if (exchange_snapshot(task->principal, task_id, "get").at("status") !=
+                            "working")
+                        {
+                            tasks.erase(it);
+                            continue;
+                        }
+                    }
+                    catch (const McpError&)
+                    {
+                        task->state = State::Failed;
+                        task->status_message = "Unable to verify task before execution";
+                        task->error = {{"code", mcp::kInternalError},
+                                       {"message", task->status_message}};
+                        publish_background(*task);
+                        continue;
+                    }
+                }
                 leg = queued_leg;
                 task->running = true;
                 arguments = task->arguments;
@@ -280,6 +463,18 @@ struct TasksExtension::Impl
         task->touched = std::chrono::steady_clock::now();
         if (task->cancelled || task->leg != leg)
             return;
+        finish_leg(task, std::move(result), error);
+        publish_background(*task);
+        // Redis is authoritative once the final snapshot is durable. Release
+        // the callback, request scope and bearer token with the local task.
+        if (options.redis_command && !task->unpublished &&
+            (task->cancelled || task->state != State::InputRequired))
+            tasks.erase(task->id);
+    }
+
+    void finish_leg(const std::shared_ptr<Task>& task, Json result,
+                    const std::optional<Json>& error)
+    {
         if (error)
         {
             task->state = State::Failed;
@@ -335,12 +530,18 @@ struct TasksExtension::Impl
     {
         auto task = std::make_shared<Task>();
         task->id = util::crypto::base64url_encode(util::crypto::random_bytes(32));
+        task->principal = task_scope();
         task->tool_name = request.name;
         task->arguments = request.arguments;
-        task->run_tool =
-            [token = current_access_token_handle(), run = request.run_tool](const Json& arguments)
+        auto context = std::make_shared<RequestScope>();
+        if (const auto current = current_request_scope())
+            *context = *current;
+        context->task_id = task->id;
+        task->run_tool = [token = current_access_token_handle(), context,
+                          run = request.run_tool](const Json& arguments)
         {
             AccessTokenScope scope(token);
+            RequestScopeGuard guard(context);
             return run(arguments);
         };
         task->created_at = now_iso();
@@ -349,6 +550,9 @@ struct TasksExtension::Impl
         if (stopping)
             throw McpError(mcp::kInternalError,
                            "Background tasks require a running tasks extension.");
+        purge_expired();
+        if (options.redis_command)
+            exchange_snapshot(task->principal, task->id, "create", snapshot(*task));
         tasks[task->id] = task;
         enqueue(task->id, task->leg);
 
@@ -361,34 +565,50 @@ struct TasksExtension::Impl
     Json get(const std::string& task_id)
     {
         std::lock_guard<std::mutex> lock(mutex);
-        auto task = find(task_id);
-        Json out;
-        if (task->cancelled)
-            out = task_fields(*task, "cancelled");
-        else if (task->state == State::InputRequired)
+        if (options.redis_command)
         {
-            out = task_fields(*task, "input_required");
+            auto it = tasks.find(task_id);
+            const auto principal = task_scope();
+            if (it != tasks.end() && it->second->principal == principal)
+            {
+                if (it->second->unpublished)
+                    publish(*it->second);
+                it->second->touched = std::chrono::steady_clock::now();
+            }
+            return exchange_snapshot(principal, task_id, "get");
+        }
+        return snapshot(*find(task_id));
+    }
+
+    Json snapshot(const Task& task) const
+    {
+        Json out;
+        if (task.cancelled)
+            out = task_fields(task, "cancelled");
+        else if (task.state == State::InputRequired)
+        {
+            out = task_fields(task, "input_required");
             Json requests = Json::object();
-            for (const auto& [surfaced, pending] : task->outstanding)
+            for (const auto& [surfaced, pending] : task.outstanding)
                 requests[surfaced] = pending.request;
             out["inputRequests"] = std::move(requests);
         }
-        else if (task->state == State::Completed)
+        else if (task.state == State::Completed)
         {
-            out = task_fields(*task, "completed");
-            out["result"] = task->result;
+            out = task_fields(task, "completed");
+            out["result"] = task.result;
         }
-        else if (task->state == State::Failed)
+        else if (task.state == State::Failed)
         {
-            out = task_fields(*task, "failed");
-            out["statusMessage"] = task->status_message;
-            out["error"] = task->error;
+            out = task_fields(task, "failed");
+            out["statusMessage"] = task.status_message;
+            out["error"] = task.error;
         }
         else
         {
-            out = task_fields(*task, "working");
-            if (!task->status_message.empty())
-                out["statusMessage"] = task->status_message;
+            out = task_fields(task, "working");
+            if (!task.status_message.empty())
+                out["statusMessage"] = task.status_message;
         }
         out["resultType"] = "complete";
         return out;
@@ -398,6 +618,15 @@ struct TasksExtension::Impl
     {
         const Json ack = Json{{"resultType", "complete"}};
         std::lock_guard<std::mutex> lock(mutex);
+        if (options.redis_command)
+        {
+            auto stored = exchange_snapshot(task_scope(), task_id, "get");
+            if (stored.at("status") != "input_required")
+                return ack;
+            if (tasks.find(task_id) == tasks.end())
+                throw McpError(mcp::kInternalError,
+                               "Task input must be submitted to the originating server");
+        }
         auto task = find(task_id);
         if (task->cancelled || task->state != State::InputRequired)
             return ack;
@@ -415,20 +644,34 @@ struct TasksExtension::Impl
         if (answered.empty())
             return ack;
 
+        // Preserve the existing callback, including mutable captures. Only
+        // stage state that changes during input submission.
+        Task staged;
+        staged.id = task->id;
+        staged.created_at = task->created_at;
+        staged.principal = task->principal;
+        staged.state = task->state;
+        staged.outstanding = task->outstanding;
+        staged.collected = task->collected;
         // Answers accumulate: a client may answer one key at a time.
         for (const auto& surfaced : answered)
         {
-            task->collected[task->outstanding[surfaced].tool_key] = responses[surfaced];
-            task->outstanding.erase(surfaced);
+            staged.collected[staged.outstanding[surfaced].tool_key] = responses[surfaced];
+            staged.outstanding.erase(surfaced);
         }
-        if (!task->outstanding.empty())
-            return ack;
-
-        // Every request is answered: re-enter the tool with the answers.
-        task->leg += 1;
-        task->state = State::Working;
-        task->status_message.clear();
-        enqueue(task->id, task->leg);
+        if (staged.outstanding.empty())
+            staged.state = State::Working;
+        publish(staged);
+        task->outstanding = std::move(staged.outstanding);
+        task->collected = std::move(staged.collected);
+        task->cancelled = staged.cancelled;
+        if (!task->cancelled && staged.state == State::Working)
+        {
+            task->leg += 1;
+            task->state = State::Working;
+            task->status_message.clear();
+            enqueue(task->id, task->leg);
+        }
         return ack;
     }
 
@@ -436,6 +679,24 @@ struct TasksExtension::Impl
     {
         const Json ack = Json{{"resultType", "complete"}};
         std::lock_guard<std::mutex> lock(mutex);
+        if (options.redis_command)
+        {
+            const auto principal = task_scope();
+            auto stored = exchange_snapshot(principal, task_id, "get");
+            if (stored.at("status") == "working" || stored.at("status") == "input_required")
+            {
+                stored["status"] = "cancelled";
+                stored["lastUpdatedAt"] = now_iso();
+                stored.erase("statusMessage");
+                stored.erase("inputRequests");
+                stored = exchange_snapshot(principal, task_id, "publish", stored);
+            }
+            auto it = tasks.find(task_id);
+            if (stored.at("status") == "cancelled" && it != tasks.end() &&
+                it->second->principal == principal)
+                it->second->cancelled = true;
+            return ack;
+        }
         auto task = find(task_id);
         // Terminal statuses are final.
         if (task->cancelled || task->state == State::Completed || task->state == State::Failed)
@@ -529,15 +790,21 @@ std::vector<MethodBinding> TasksExtension::methods()
 Json TasksExtension::intercept_tool_call(const ToolCallRequest& request,
                                          const ToolCallContinuation& call_next)
 {
-    auto support = task_support_of(server(), request.name);
-    if (!support || *support == TaskSupport::Forbidden || !request.run_tool)
+    const tools::Tool* selected = nullptr;
+    for (const auto& [name, tool] : server().list_all_tools())
+        if (name == request.name)
+        {
+            selected = tool;
+            break;
+        }
+    if (!selected || selected->task_support() == TaskSupport::Forbidden || !request.run_tool)
         return call_next();
 
     // Extension negotiation exists only on the sessionless era; an opt-in on a
     // handshake-era request is treated as absent.
     const bool opted_in = request.modern && request.client_settings(kTasksExtensionId);
 
-    if (*support == TaskSupport::Required)
+    if (selected->task_support() == TaskSupport::Required)
     {
         if (!opted_in)
             throw McpError(mcp::kMissingRequiredClientCapability,
@@ -549,15 +816,79 @@ Json TasksExtension::intercept_tool_call(const ToolCallRequest& request,
     else if (!opted_in)
         return call_next();
 
-    // Validate before creating task state, so bad arguments fail the call
-    // rather than an orphaned task.
-    for (const auto& [tool_name, tool] : server().list_all_tools())
-        if (tool_name == request.name && tool)
+    const auto tool = *selected;
+    std::vector<MountStep> path;
+    if (!mount_path(server(), request.name, selected, path))
+    {
+        // Provider and transformed callables own their dispatch wrappers.
+        tool.validate_input_if_enabled(request.arguments);
+        return impl_->create(request);
+    }
+
+    ToolCallRequest submission = request;
+    submission.run_tool = [tool, path](const Json& args)
+    {
+        Json result = tool.invoke(args);
+        for (auto it = path.rbegin(); it != path.rend(); ++it)
+            if (!it->prefix.empty())
+                FastMCP::namespace_resource_links(result, it->prefix);
+        const auto& schema = tool.output_schema();
+        return mcp::tool_call_result(result, !schema.is_null(),
+                                     mcp::output_schema_wraps_result(schema));
+    };
+    // Each child can reject, rewrite arguments, or return a cached result
+    // before a task exists. Only the accepted body runs on the worker.
+    std::function<Json(std::size_t, const Json&)> submit;
+    submit = [&](std::size_t index, const Json& args) -> Json
+    {
+        if (index == path.size())
         {
-            tool->validate_input_if_enabled(request.arguments);
-            break;
+            tool.validate_input_if_enabled(args);
+            submission.arguments = args;
+            return impl_->create(submission);
         }
-    return impl_->create(request);
+        const auto& step = path[index];
+        auto scope = std::make_shared<RequestScope>();
+        if (auto current = current_request_scope())
+            *scope = *current;
+        scope->server = step.child;
+        if (scope->tool_pin)
+            scope->tool_pin->first = step.name;
+        RequestScopeGuard guard(scope);
+        if (!step.child->has_middleware())
+            return submit(index + 1, args);
+        MiddlewareContext ctx;
+        ctx.server = step.child;
+        ctx.method = "tools/call";
+        ctx.tool_name = step.name;
+        ctx.request_id = scope->request_id.value_or("mount");
+        ctx.timestamp = std::chrono::steady_clock::now();
+        ctx.message =
+            Json{{"jsonrpc", "2.0"},
+                 {"id", *ctx.request_id},
+                 {"method", ctx.method},
+                 {"params", {{"name", step.name}, {"arguments", args}, {"_meta", request.meta}}}};
+        auto response = step.child->middleware_pipeline()->execute(
+            ctx,
+            [&](const MiddlewareContext& next)
+            {
+                const auto& params = next.message.at("params");
+                if (params.value("name", "") != step.name)
+                    throw invalid_params();
+                return Json{
+                    {"jsonrpc", "2.0"},
+                    {"id", *ctx.request_id},
+                    {"result", submit(index + 1, params.value("arguments", Json::object()))}};
+            });
+        if (response.contains("error"))
+        {
+            const auto& error = response.at("error");
+            throw McpError(error.value("code", -32603), error.value("message", "error"),
+                           error.value("data", Json()));
+        }
+        return response.contains("result") ? response.at("result") : response;
+    };
+    return submit(0, request.arguments);
 }
 
 } // namespace fastmcpp::server

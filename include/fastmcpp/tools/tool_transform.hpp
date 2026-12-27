@@ -277,9 +277,13 @@ create_transformed_tool(const Tool& parent, std::optional<std::string> new_name 
     auto parent_copy = parent;
 
     // Create forwarding function that maps args and calls parent
-    Tool::Fn forwarding_fn =
-        [parent_copy = std::move(parent_copy), arg_mapping, hidden_defaults](const Json& args)
+    Tool::Fn forwarding_fn = [parent_copy = std::move(parent_copy), arg_mapping, hidden_defaults,
+                              passthrough = transform_args.empty()](const Json& args)
     {
+        // A rename must also forward fields absent from the advertised schema.
+        // Proxies may know only the latest version's parameter names.
+        if (passthrough)
+            return parent_copy.invoke(args);
         Json parent_args = transform_args_to_parent(args, arg_mapping, hidden_defaults);
         return parent_copy.invoke(parent_args);
     };

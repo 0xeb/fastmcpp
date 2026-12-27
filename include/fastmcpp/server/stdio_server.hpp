@@ -12,6 +12,10 @@
 
 namespace fastmcpp::server
 {
+namespace detail
+{
+class RunningCalls;
+}
 
 class ServerStream;
 
@@ -106,6 +110,7 @@ class StdioServerWrapper
     };
 
     McpHandler handler_;
+    std::shared_ptr<detail::RunningCalls> running_calls_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     std::thread thread_;

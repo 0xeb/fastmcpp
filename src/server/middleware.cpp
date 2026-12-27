@@ -1,13 +1,75 @@
 #include "fastmcpp/server/middleware.hpp"
 
+#include "fastmcpp/app.hpp"
 #include "fastmcpp/exceptions.hpp"
 #include "fastmcpp/prompts/manager.hpp"
 #include "fastmcpp/resources/manager.hpp"
 #include "fastmcpp/server/context.hpp"
+#include "fastmcpp/server/middleware_pipeline.hpp"
 #include "fastmcpp/server/server.hpp"
 
 namespace fastmcpp::server
 {
+
+std::optional<std::string> CachingMiddleware::visible_components(const MiddlewareContext& ctx)
+{
+    if (!ctx.server)
+        return std::string{};
+    const auto& app = *ctx.server;
+    Json keys = Json::array({current_principal().value_or("")});
+    auto add = [&](const std::string& name, const std::optional<std::string>& version)
+    { keys.push_back({name, version.value_or("")}); };
+    if (ctx.method == "tools/call")
+    {
+        auto tool = app.find_tool_info(ctx.tool_name.value_or(""));
+        if (!tool)
+            return std::nullopt;
+        add(tool->name, tool->version);
+    }
+    else if (ctx.method == "tools/list")
+    {
+        for (const auto& tool : app.list_all_tools_info())
+        {
+            add(tool.name, tool.version);
+            if (tool._meta && tool._meta->contains("fastmcp") &&
+                tool._meta->at("fastmcp").contains("versions"))
+                keys.push_back(tool._meta->at("fastmcp").at("versions"));
+        }
+    }
+    else if (ctx.method == "prompts/list" || ctx.method == "prompts/get")
+    {
+        const auto pin = util::versions::component_pin(ctx.message.value("params", Json::object()));
+        for (const auto& prompt : app.list_prompt_components(pin))
+            if (ctx.method == "prompts/list" || prompt.name == ctx.prompt_name)
+            {
+                add(prompt.name, prompt.version);
+                keys.push_back(prompt.available_versions);
+            }
+    }
+    else if (ctx.method == "resources/list" || ctx.method == "resources/read")
+    {
+        const auto pin = util::versions::component_pin(ctx.message.value("params", Json::object()));
+        for (const auto& resource : app.list_all_resources(pin))
+            if (ctx.method == "resources/list" || resource.uri == ctx.resource_uri)
+            {
+                add(resource.uri, resource.version);
+                keys.push_back(resource.available_versions);
+            }
+        if (ctx.method == "resources/read" && ctx.resource_uri && keys.size() == 1)
+            for (auto& resource : app.list_all_templates(pin))
+            {
+                resource.parse();
+                if (resource.match(*ctx.resource_uri))
+                {
+                    add(resource.uri_template, resource.version);
+                    keys.push_back(resource.available_versions);
+                }
+            }
+    }
+    if (keys.size() == 1 && (ctx.method == "prompts/get" || ctx.method == "resources/read"))
+        return std::nullopt;
+    return keys.dump();
+}
 
 void ToolInjectionMiddleware::add_prompt_tools(const prompts::PromptManager& pm)
 {

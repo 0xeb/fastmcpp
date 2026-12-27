@@ -1,5 +1,6 @@
 #include "fastmcpp/server/request_scope.hpp"
 
+#include "../internal/pyjson.hpp"
 #include "fastmcpp/server/auth_context.hpp"
 #include "fastmcpp/telemetry.hpp"
 #include "fastmcpp/util/crypto.hpp"
@@ -46,7 +47,16 @@ std::optional<std::string> session_scope_key(const RequestScope& scope)
     if (!scope.modern)
     {
         if (scope.session_id && !scope.session_id->empty())
-            return scope.session_id;
+        {
+            if (scope.session)
+                return scope.session_id;
+            // A caller-chosen id cannot stand in for a server-issued session.
+            const auto principal = current_principal();
+            using OJ = nlohmann::ordered_json;
+            const auto parts =
+                OJ::array({principal ? OJ(*principal) : OJ(nullptr), *scope.session_id});
+            return "client:" + hex(util::crypto::sha256(internal::pyjson::dumps(parts)));
+        }
         // stdio carries no session id: the connection is the process's one client.
         if (scope.transport == std::optional<std::string>("stdio"))
             return std::string("process");

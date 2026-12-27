@@ -64,6 +64,19 @@ tools::Tool Namespace::clone_tool_with_name(const tools::Tool& tool, const std::
     tools::Tool cloned(name, tool.input_schema(), tool.output_schema(), forwarding_fn, tool.title(),
                        tool.description(), tool.icons(), {}, tool.task_support());
     cloned.set_timeout(tool.timeout());
+    cloned.set_auth(tool.auth());
+    cloned.set_tags(tool.tags());
+    cloned.set_hidden(tool.is_hidden());
+    cloned.set_validate_args(tool.validate_args());
+    cloned.set_sequential(tool.sequential());
+    if (tool.version())
+        cloned.set_version(*tool.version());
+    if (tool.app())
+        cloned.set_app(*tool.app());
+    if (tool.meta())
+        cloned.set_meta(*tool.meta());
+    if (tool.annotations())
+        cloned.set_annotations(*tool.annotations());
     return cloned;
 }
 
@@ -143,11 +156,31 @@ Namespace::get_resource_template(const std::string& uri,
     return templ;
 }
 
+void Namespace::project_prompt(prompts::Prompt& prompt) const
+{
+    const auto& ns = *this;
+    prompt.name = ns.transform_name(prompt.name);
+    if (!prompt.generator)
+        return;
+    prompt.generator = [inner = std::move(prompt.generator), ns](const Json& args)
+    {
+        auto messages = inner(args);
+        for (auto& msg : messages)
+            if (msg.resource_link && msg.resource_link->contains("uri") &&
+                (*msg.resource_link)["uri"].is_string())
+            {
+                auto& uri = (*msg.resource_link)["uri"];
+                uri = ns.transform_uri(uri.get<std::string>());
+            }
+        return messages;
+    };
+}
+
 std::vector<prompts::Prompt> Namespace::list_prompts(const ListPromptsNext& call_next) const
 {
     auto prompts = call_next();
     for (auto& prompt : prompts)
-        prompt.name = transform_name(prompt.name);
+        project_prompt(prompt);
     return prompts;
 }
 
@@ -162,7 +195,7 @@ std::optional<prompts::Prompt> Namespace::get_prompt(const std::string& name,
     if (!prompt)
         return std::nullopt;
 
-    prompt->name = name;
+    project_prompt(*prompt);
     return prompt;
 }
 

@@ -109,6 +109,15 @@ class Server
     {
         return icons_;
     }
+    const std::optional<std::string>& description() const
+    {
+        return description_;
+    }
+    void set_description(std::optional<std::string> value)
+    {
+        description_ = std::move(value);
+    }
+
     const std::optional<std::string>& instructions() const
     {
         return instructions_;
@@ -128,6 +137,7 @@ class Server
     std::string version_;
     std::optional<std::string> website_url_;
     std::optional<std::vector<fastmcpp::Icon>> icons_;
+    std::optional<std::string> description_;
     std::optional<std::string> instructions_;
     std::optional<bool> strict_input_validation_;
 
